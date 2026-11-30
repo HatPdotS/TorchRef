@@ -225,6 +225,24 @@ class SigmaAXrayTarget(XrayTarget):
         :meth:`__init__` on why that cadence is load-bearing."""
         self._sigma_a.reset()
 
+    def sigma_a_estimate(self, fcalc: torch.Tensor = None) -> SigmaAEstimate:
+        """The free-set model-error estimate this likelihood is evaluated with.
+
+        Every field is per reflection over the full data (row-aligned with
+        ``data.hkl``) and detached. It is the cached estimate, so after changing the
+        model call :meth:`maintenance` first or the estimate describes the old one.
+
+        Parameters
+        ----------
+        fcalc : torch.Tensor, optional
+            Pre-computed structure factors, shape (N,), used instead of the model's.
+
+        Returns
+        -------
+        SigmaAEstimate
+        """
+        return self._loss_inputs(fcalc=fcalc, sub=self._data.all).est
+
 
 class AlphaCentredMixin:
     """Centre the likelihood on ``alpha*|F_calc|`` instead of ``|F_calc|``.
