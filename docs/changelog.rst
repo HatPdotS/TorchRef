@@ -2,6 +2,12 @@ Changelog
 =========
 
 
+Version 0.8.2
+-------------
+
+- Faster VDW pair-list builds for models with many alternates or with atoms spread over the cell: the search skips symmetry images out of reach of the model and pairs between different altlocs
+
+
 Version 0.8.1
 -------------
 

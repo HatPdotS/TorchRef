@@ -18,6 +18,8 @@ import torch
 
 from torchref.config import dtypes
 from torchref.model.model import Model
+from torchref.symmetry import SpaceGroup
+from torchref.symmetry.cell import Cell
 from torchref.topology import nonbonded as nb
 
 CUTOFF = 6.0
@@ -52,7 +54,8 @@ def _image_table(path):
     return dict(
         n_atoms=xyz.shape[0], n_combos=len(op_indices), identity=identity,
         grid_dims=grid_dims, flat_cell=flat_cell, atom_idx=atom_idx,
-        combo_idx=combo_idx, cart_pos=cart_pos, min_width=min(widths),
+        combo_idx=combo_idx, cart_pos=cart_pos, min_width=min(widths), xyz=xyz,
+        altloc=np.asarray(model.ctx.topology.atoms.altloc),
     )
 
 
@@ -110,6 +113,69 @@ def test_kdtree_output_convention(table):
     intra = c == t["identity"]
     assert bool((i[intra] < j[intra]).all()), "intra-ASU pairs once, i < j, no self"
     assert i.dtype == j.dtype == c.dtype == torch.int64
+
+
+def test_kdtree_over_the_images_within_reach_finds_every_pair(table):
+    t = table
+    near = nb.images_within_reach(t["cart_pos"], t["xyz"], CUTOFF)
+    assert float(near.float().mean()) < 0.5, "most images are out of reach"
+
+    every = nb.find_pairs_kdtree(
+        t["cart_pos"], t["atom_idx"], t["combo_idx"], CUTOFF, t["identity"]
+    )
+    within = nb.find_pairs_kdtree(
+        t["cart_pos"][near], t["atom_idx"][near], t["combo_idx"][near], CUTOFF,
+        t["identity"],
+    )
+    assert np.array_equal(_keys(*every, t), _keys(*within, t))
+
+
+def test_contacts_just_inside_the_cutoff_along_an_axis_are_kept():
+    """One atom in a P1 cube 0.05 A narrower than the cutoff meets its six face
+    neighbours straight along the axes, where the bounding-box tests of the combination
+    prefilter and the image cull leave the least room."""
+    cpu = torch.device("cpu")
+    edge = CUTOFF - 0.05
+    cell = Cell([edge, edge, edge, 90.0, 90.0, 90.0], device=cpu)
+    sg = SpaceGroup("P 1", device=cpu)
+    xyz = torch.tensor([[1.0, 2.0, 3.0]], dtype=dtypes.float)
+
+    op_indices, offsets = nb.prefilter_symop_offsets(cell, sg, xyz, CUTOFF)
+    identity = ((op_indices == 0) & (offsets == 0).all(dim=1)).nonzero()[0].item()
+    grid_dims = torch.ones(3, dtype=dtypes.int)
+    _, atom_idx, combo_idx, cart_pos = nb.assign_to_grid(
+        xyz, cell, sg, op_indices, offsets, grid_dims
+    )
+    near = nb.images_within_reach(cart_pos, xyz, CUTOFF)
+    _, _, combo = nb.find_pairs_kdtree(
+        cart_pos[near], atom_idx[near], combo_idx[near], CUTOFF, identity
+    )
+
+    faces = torch.cat([torch.eye(3), -torch.eye(3)]).to(offsets.dtype)
+    assert sorted(offsets[combo].tolist()) == sorted(faces.tolist())
+
+
+@pytest.fixture(scope="module", params=["3K7M.pdb", "7L84.pdb"])
+def alternates(request, pdb_dir):
+    return _image_table(pdb_dir / request.param)
+
+
+def test_kdtree_by_altloc_is_the_search_without_mixed_alternates(alternates):
+    """Given altlocs, the search returns every pair the full search finds except those
+    between two different non-blank altlocs, under the same convention and order."""
+    t = alternates
+    i, j, c = nb.find_pairs_kdtree(
+        t["cart_pos"], t["atom_idx"], t["combo_idx"], CUTOFF, t["identity"]
+    )
+    alt_i, alt_j = t["altloc"][i.numpy()], t["altloc"][j.numpy()]
+    mixed = torch.from_numpy((alt_i != " ") & (alt_j != " ") & (alt_i != alt_j))
+    assert bool(mixed.any()) and bool((~mixed).any())
+
+    got = nb.find_pairs_kdtree(
+        t["cart_pos"], t["atom_idx"], t["combo_idx"], CUTOFF, t["identity"],
+        altloc=t["altloc"],
+    )
+    assert np.array_equal(_keys(*got, t), _keys(i[~mixed], j[~mixed], c[~mixed], t))
 
 
 def test_grid_cells_take_the_configured_int_dtype(table):

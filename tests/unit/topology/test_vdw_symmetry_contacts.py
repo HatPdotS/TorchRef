@@ -200,6 +200,62 @@ def test_production_builder_keeps_its_contacts_under_a_lattice_shift(model_1daw)
     )
 
 
+def test_production_builder_keeps_its_contacts_with_waters_in_other_cells(model_1daw):
+    """Each unbonded water moved by its own lattice translation leaves the crystal, and
+    so every contact, unchanged. Contacts are compared per unordered atom pair, since a
+    contact inside the ASU (listed once) can become an image contact (listed from both
+    ends at half weight). The waters then span three cells along each axis, which no
+    longer bounds the search by the model's radius. Waters linked to the Mg ions stay:
+    bonded exclusions apply inside the ASU only."""
+    restraints = model_1daw.restraints
+    topology = restraints.topology
+    cell, sg = model_1daw.cell, model_1daw.spacegroup
+    xyz = model_1daw.xyz().detach()
+    radii = torch.as_tensor(topology.atoms.vdw_radii, dtype=get_float_dtype())
+
+    def contacts(coords):
+        vdw = nb.build_vdw_restraints_gpu(
+            xyz=coords,
+            vdw_radii=radii,
+            cell=cell,
+            sg=sg,
+            topology=topology,
+            exclusion_set=topology.atoms.exclusions_12_13_14(),
+            cutoff=CUTOFF,
+            inter_residue_only=False,
+        )
+        pos1, pos2 = nonbonded_pair_positions(
+            coords,
+            vdw["indices"],
+            vdw["symop_indices"],
+            vdw["cell_offsets"],
+            sg.matrices,
+            sg.translations,
+            cell.fractional_matrix,
+            cell.inv_fractional_matrix,
+        )
+        copies = (vdw["weights"] / nb.IMAGE_PAIR_WEIGHT).round().long()
+        i, j = vdw["indices"].sort(dim=1).values.T
+        return _group(
+            i.repeat_interleave(copies),
+            j.repeat_interleave(copies),
+            (pos2 - pos1).norm(dim=1).repeat_interleave(copies),
+        )
+
+    moved = np.asarray(topology.columns()["resname"]) == "HOH"
+    moved[[k for pair in topology.atoms.exclusions_12_13_14() for k in pair]] = False
+    residue_of = topology.atoms.residue_of.cpu().numpy()
+    rng = np.random.default_rng(0)
+    shift = rng.integers(-1, 2, size=(residue_of.max() + 1, 3))[residue_of]
+    shift[~moved] = 0
+    assert moved.sum() > 200
+    scattered = xyz + cell.fractional_to_cartesian(
+        torch.as_tensor(shift, dtype=xyz.dtype)
+    )
+
+    _assert_same_contacts(contacts(scattered), contacts(xyz))
+
+
 def test_pair_indices_take_the_configured_int_dtype(model_1daw):
     """Like the operation indices and cell offsets beside them, and every other
     restraint index, the atom indices of the pair list are the configured int dtype."""
