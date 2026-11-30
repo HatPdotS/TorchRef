@@ -241,11 +241,13 @@ def prefilter_symop_offsets(
 
     An image can hold an atom within ``cutoff`` of the model only if it moves the
     centroid by at most ``2 r + cutoff``, ``r`` being the largest atom-centroid
-    distance. Every combination meeting that bound is returned, however far the
-    coordinates sit from the origin cell: the offsets are relative to ``xyz`` as
-    given, which is how :func:`assign_to_grid` and the VDW kernels form images from
-    them (:func:`~torchref.base.coordinates.symmetry_images.symmetry_image_positions`,
-    on unwrapped coordinates). Always includes the identity (op=0, offset=0).
+    distance, and only if the box around its transformed bounding-box corners
+    overlaps the model's bounding box grown by ``cutoff``. Every combination meeting
+    both bounds is returned, however far the coordinates sit from the origin cell:
+    the offsets are relative to ``xyz`` as given, which is how :func:`assign_to_grid`
+    and the VDW kernels form images from them
+    (:func:`~torchref.base.coordinates.symmetry_images.symmetry_image_positions`, on
+    unwrapped coordinates). Always includes the identity (op=0, offset=0).
 
     Parameters
     ----------
@@ -305,8 +307,66 @@ def prefilter_symop_offsets(
         centroid.expand_as(candidates), candidate_ops, offsets, *tables
     )
     keep = in_box & ((image - centroid).norm(dim=-1) <= reach)
+    ops_kept, offsets_kept = candidate_ops[keep], offsets[keep]
 
-    return candidate_ops[keep], offsets[keep]
+    # The sphere's reach is twice the model's radius, so a model spread over the cell
+    # keeps every combination whose image centroid lies within about two cell
+    # diagonals. An image of the bounding box lies inside the box around its eight
+    # transformed corners, which rules out most of those.
+    corners = torch.where(
+        _BOX_CORNERS.to(device), xyz.max(dim=0).values, xyz.min(dim=0).values
+    )
+    corner_images = symmetry_image_positions(
+        corners[:, None, :], ops_kept, offsets_kept, *tables
+    )  # (8, M, 3)
+    lo, hi = _reach_box(xyz, cutoff)
+    overlaps = (corner_images.amin(dim=0) <= hi) & (corner_images.amax(dim=0) >= lo)
+    overlaps = overlaps.all(dim=-1)
+
+    return ops_kept[overlaps], offsets_kept[overlaps]
+
+
+#: The eight corners of a box as ``(8, 3)`` flags: True takes the upper bound.
+_BOX_CORNERS = torch.cartesian_prod(*[torch.tensor([0, 1])] * 3).bool()
+
+#: Slack in Å added to the cutoff of the bounding-box tests, so float32 rounding of
+#: image positions cannot drop a pair found just inside the cutoff.
+_BOX_SLACK = 1e-2
+
+
+def _reach_box(xyz: torch.Tensor, cutoff: float) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Lower and upper ``(3,)`` corners of the model's bounding box grown by ``cutoff``.
+
+    Every point closer than ``cutoff`` to an atom of ``xyz`` (Cartesian, Å) lies inside.
+    """
+    reach = cutoff + _BOX_SLACK
+    return xyz.min(dim=0).values - reach, xyz.max(dim=0).values + reach
+
+
+def images_within_reach(
+    cart_pos: torch.Tensor, xyz: torch.Tensor, cutoff: float
+) -> torch.Tensor:
+    """Mask of the images that can lie closer than ``cutoff`` to an atom of the model.
+
+    An image beyond the model's bounding box grown by ``cutoff`` has no partner, so a
+    pair search over the masked images finds every pair a search over all of them does.
+
+    Parameters
+    ----------
+    cart_pos : (E, 3) float
+        Cartesian image positions in Å, from :func:`assign_to_grid`.
+    xyz : (N, 3) float
+        Cartesian ASU coordinates in Å, as passed to :func:`assign_to_grid`.
+    cutoff : float
+        Cartesian distance cutoff in Å.
+
+    Returns
+    -------
+    torch.Tensor
+        ``(E,)`` bool, on ``cart_pos``'s device.
+    """
+    lo, hi = _reach_box(xyz.to(cart_pos.dtype), cutoff)
+    return ((cart_pos >= lo) & (cart_pos <= hi)).all(dim=1)
 
 
 # ------------------------------------------------------------------ #
@@ -727,6 +787,7 @@ def find_pairs_kdtree(
     combo_idx: torch.Tensor,
     cutoff: float,
     identity_combo: int,
+    altloc: Optional[np.ndarray] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """CPU counterpart of :func:`find_pairs_periodic_grid_v2`, on a k-d tree.
 
@@ -743,13 +804,20 @@ def find_pairs_kdtree(
     Parameters
     ----------
     cart_pos : (E, 3) float
-        Cartesian image positions from :func:`assign_to_grid`, unsorted.
+        Cartesian image positions from :func:`assign_to_grid`, unsorted. Any subset
+        of the image table that holds every ASU entry.
     atom_idx, combo_idx : (E,) long
         ASU atom index and (symop, offset) combo index per entry.
     cutoff : float
         Cartesian distance cutoff in Angstrom.
     identity_combo : int
         Combo index corresponding to the identity (op=0, offset=0).
+    altloc : (N,) str array, optional
+        Altloc label per ASU atom, ``' '`` for none. Given, pairs between two
+        different labels, neither blank, are left out, as :func:`filter_pairs` would
+        drop them: each label's atoms are searched against the blank and same-label
+        images only. In an ensemble modelled as alternates most pairs within the
+        cutoff are between different alternates, so this skips most of the search.
     """
     from scipy.spatial import cKDTree
 
@@ -758,15 +826,30 @@ def find_pairs_kdtree(
     atoms = atom_idx.cpu().numpy()
     combos = combo_idx.cpu().numpy()
 
-    asu = np.nonzero(combos == identity_combo)[0]
-    found = cKDTree(pos[asu]).sparse_distance_matrix(
-        cKDTree(pos), cutoff, output_type="ndarray"
-    )
-    # sparse_distance_matrix keeps d <= cutoff; the grid search keeps d < cutoff.
-    found = found[found["v"] < cutoff]
-    ai = atoms[asu[found["i"]]]
-    aj = atoms[found["j"]]
-    cj = combos[found["j"]]
+    asu = combos == identity_combo
+    labels = np.full(len(atoms), " ") if altloc is None else np.asarray(altloc)[atoms]
+    images = {label: np.nonzero(labels == label)[0] for label in np.unique(labels)}
+    trees = {label: cKDTree(pos[rows]) for label, rows in images.items()}
+
+    found_i, found_j = [np.empty(0, dtype=np.intp)], [np.empty(0, dtype=np.intp)]
+    for label, rows in images.items():
+        query_rows = rows[asu[rows]]
+        if len(query_rows) == 0:
+            continue
+        query = cKDTree(pos[query_rows])
+        partners = images if label == " " else {" ", label} & images.keys()
+        for partner in partners:
+            hits = query.sparse_distance_matrix(
+                trees[partner], cutoff, output_type="ndarray"
+            )
+            # sparse_distance_matrix keeps d <= cutoff, the grid search d < cutoff.
+            hits = hits[hits["v"] < cutoff]
+            found_i.append(query_rows[hits["i"]])
+            found_j.append(images[partner][hits["j"]])
+    rows_i, rows_j = np.concatenate(found_i), np.concatenate(found_j)
+    ai = atoms[rows_i]
+    aj = atoms[rows_j]
+    cj = combos[rows_j]
     # Intra-ASU contacts come back from both ends; keep i < j, which also drops self.
     keep = (cj != identity_combo) | (ai < aj)
     ai, aj, cj = ai[keep], aj[keep], cj[keep]
@@ -982,24 +1065,29 @@ def build_vdw_restraints_gpu(
     flat_cell, atom_idx, combo_idx, cart_pos = assign_to_grid(
         xyz_asu, cell, sg, op_indices, cell_offsets_valid, grid_dims
     )
+    # The search sees only images that can have a partner; filter_pairs still reads
+    # the full atom-major table.
+    near = images_within_reach(cart_pos, xyz_asu, cutoff)
+    near_pos, near_atom, near_combo = cart_pos[near], atom_idx[near], combo_idx[near]
+    log.info(f"  Pair search over {near_pos.shape[0]} of {cart_pos.shape[0]} images")
 
     if device.type == "cpu":
         # Steps 3-4 on CPU: a k-d tree, whose cost follows the pairs found rather
         # than the padded cell tiles of the grid search below.
-        log.info(f"  Pair search: k-d tree over {cart_pos.shape[0]} images")
         pair_atom_i, pair_atom_j, pair_combo_j = find_pairs_kdtree(
-            cart_pos, atom_idx, combo_idx, cutoff, identity_combo
+            near_pos, near_atom, near_combo, cutoff, identity_combo,
+            altloc=topology.atoms.altloc,
         )
     else:
         n_grid_total = grid_dims[0].item() * grid_dims[1].item() * grid_dims[2].item()
 
         # Step 3: sort into cell list
         sort_order, unique_cells, starts, cell_lookup = build_cell_list(
-            flat_cell, n_grid_total
+            flat_cell[near], n_grid_total
         )
-        cart_sorted = cart_pos[sort_order]
-        atom_idx_sorted = atom_idx[sort_order]
-        combo_idx_sorted = combo_idx[sort_order]
+        cart_sorted = near_pos[sort_order]
+        atom_idx_sorted = near_atom[sort_order]
+        combo_idx_sorted = near_combo[sort_order]
 
         if enabled(log, logging.INFO):
             n_occupied = len(unique_cells)
