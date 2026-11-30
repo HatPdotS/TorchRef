@@ -1,7 +1,7 @@
 """Fourier transforms in the crystallographic convention, grid generation, and
-the 2Fo-Fc / Fo-Fc map coefficients."""
+the map coefficients (2Fo-Fc / Fo-Fc and sigma_A-weighted 2mFo-DFc / mFo-DFc)."""
 
-from .coefficients import map_coefficients
+from .coefficients import figure_of_merit, map_coefficients, weighted_map_coefficients
 from .fft import fft, ifft
 
 from .grid import (
@@ -15,5 +15,7 @@ __all__ = [
     # Grid functions
     "get_real_grid",
     # Map coefficients
+    "figure_of_merit",
     "map_coefficients",
+    "weighted_map_coefficients",
 ]

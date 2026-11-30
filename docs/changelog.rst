@@ -5,6 +5,8 @@ Changelog
 Unreleased
 ----------
 
+- New ``ModelFT.solvate(data)`` returns the model with water oxygens picked from its sigma_A-weighted mFo-DFc map; the picker (``torchref.maps.pick_waters``, thresholds in ``WaterPickingRules``) leaves the free reflections out of both maps it reads
+- ``Map`` computes sigma_A-weighted ``"2mFo-DFc"`` and ``"mFo-DFc"`` maps (``sigma_a``, from the new ``sigma_a_estimate()`` of the ``ml``-family X-ray targets) and can leave out the free reflections (``exclude_free``); ``weighted_map_coefficients`` and ``figure_of_merit`` form the coefficients
 - Batched molecular-replacement maps on CUDA (Triton): ``rotation_function_maps`` returns ``(B, n_beta, N, N)`` rotation-function maps and ``translation_function_maps`` ``(R, nx, ny, nz)`` translation-function maps per system, for many (model, data) systems in one call
 - Fixed ``Model.rotate`` and the molecular-replacement pipeline's oriented search model leaving anisotropic ADPs unrotated: ``U`` now turns with the coordinates, ``U' = R U R^T``
 - Fixed float32 accuracy loss in the fast rotation function's spherical Bessel table near the zeros of ``j_0``: it normalises on ``j_0`` or ``j_1``, whichever is larger
