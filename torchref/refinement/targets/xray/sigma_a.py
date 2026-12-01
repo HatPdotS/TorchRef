@@ -27,6 +27,7 @@ from torchref.base.targets.xray_likelihoods import _masked_sum, complex_var_from
 from torchref.refinement.model_error_estimation.sigma_a import (
     SigmaAEstimate,
     SigmaAEstimator,
+    sigma_a_from_data,
 )
 
 from .base import XrayTarget
@@ -166,24 +167,21 @@ class SigmaAXrayTarget(XrayTarget):
         # free set, so it needs the full-size arrays.
         F_calc_full = self._scaled_F_calc_full(fcalc=fcalc)
 
-        eps_full, dss_full = self._geom()
-        eps_full = eps_full.to(F_calc_full.dtype)
-        dss_full = dss_full.to(F_calc_full.dtype)
         F_obs_full, sigma_full = self._data.get_corrected_data()
         F_obs_full = F_obs_full.to(F_calc_full.dtype).reshape(-1)
-        centric_full = self._data.centric
-        # ALWAYS the free set, independent of this target's own `use_set`.
-        est_mask = self._data.free.mask
 
-        # Detached, cached until maintenance() resets it.
+        # Detached, cached until maintenance() resets it. ALWAYS fitted on the free
+        # set, independent of this target's own `use_set`.
         #
         # `sigma_obs` is passed for EVERY row, not just the ones that read `beta_model`. It
         # defines what sigma_A means: with it, sigma_A is the correlation with the noise-free
         # true amplitudes (Read, since Sigma_N = B - S2); without it, with the noisy data.
         # Passing it selectively gives the rows different sigma_A definitions.
-        est = self._sigma_a.get(
-            F_obs_full, F_calc_full, centric_full, eps_full, dss_full, est_mask,
-            sigma_obs=sigma_full.to(F_calc_full.dtype).reshape(-1),
+        est = sigma_a_from_data(
+            self._data,
+            F_calc_full,
+            estimator=self._sigma_a,
+            geometry=self._geom(),
             sigma_a_max=self.sigma_a_max,
             shrink=self.shrink,
         )

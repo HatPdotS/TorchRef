@@ -9,19 +9,24 @@ temperature factors and symmetry expansion (see :meth:`ModelFT.forward`).
 
 import logging
 import string
-from typing import NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 
 import gemmi
 import numpy as np
-import pandas as pd
 import torch
 
-from torchref._logging import TRACE, enabled, get_logger
+from torchref._logging import TRACE, enabled, get_logger, quiet
 from torchref.config import dtypes, get_debug_checks
 from torchref.model.model import Model
 from torchref.model.sf_fft import SfFFT
 from torchref.symmetry import SpaceGroup
 from torchref.utils.caching import CachedForwardMixin
+
+if TYPE_CHECKING:
+    from torchref.io.datasets.reflection_data import ReflectionData
+    from torchref.model.picking import WaterPickingRules, WaterPicks
+    from torchref.refinement.model_error_estimation.sigma_a import SigmaAEstimate
+    from torchref.scaling.scaler import Scaler
 
 log = get_logger(__name__)
 
@@ -690,40 +695,123 @@ class ModelFT(CachedForwardMixin, Model):
 
         return sf
 
-    def solvate(self, data, rules=None, scaler=None, sigma_a=None) -> "ModelFT":
-        """Return a new model with water oxygens picked from this model's mFo-DFc map.
+    def pick_waters(
+        self,
+        data: "ReflectionData",
+        rules: Optional["WaterPickingRules"] = None,
+        scaler: Optional["Scaler"] = None,
+        sigma_a: Optional["SigmaAEstimate"] = None,
+    ) -> "WaterPicks":
+        """Pick water oxygens from this model's sigma_A-weighted maps against ``data``.
 
-        The sites are :func:`~torchref.maps.water_picking.pick_waters`'s, whose maps
-        leave out ``data``'s free reflections. Each new water is an ``HOH`` oxygen in a
-        chain the model does not use, with occupancy 1 and the mean B of the model's
-        non-water, non-hydrogen atoms; existing atoms keep their current values.
-        This model is not modified.
+        Computes mFo-DFc and 2mFo-DFc on a ``d_min / rules.sampling`` grid from the
+        work reflections only (:class:`~torchref.maps.map.Map` with ``exclude_free``)
+        and hands them to :func:`~torchref.model.picking.pick_waters`, so the free
+        set has seen none of the picks. The model is not modified.
 
         Parameters
         ----------
         data : ReflectionData
             Reflections with a free set.
         rules : WaterPickingRules, optional
-            Picking thresholds; :class:`~torchref.maps.water_picking.WaterPickingRules`
+            Picking thresholds; :class:`~torchref.model.picking.WaterPickingRules`
             defaults if None.
         scaler : Scaler, optional
-            A scaler fitted to ``(data, self)``, e.g. a refinement's; fitted if None.
+            A scaler fitted to ``(data, self)``, e.g. a refinement's. If None, one is
+            fitted here (``initialize()`` then ``refine_lbfgs()``).
         sigma_a : SigmaAEstimate, optional
             The model-error estimate weighting the maps, e.g. a refinement's
-            ``xray_target_work.sigma_a_estimate()``; estimated if None.
+            ``xray_target_work.sigma_a_estimate()``. If None, estimated from ``data``
+            and the scaled F_calc.
+
+        Returns
+        -------
+        WaterPicks
+        """
+        # maps and scaling build on model, so neither can be imported at module level.
+        from torchref.maps.map import Map
+        from torchref.model.picking import WaterPickingRules, pick_waters
+        from torchref.scaling.scaler import Scaler
+
+        rules = rules or WaterPickingRules()
+        if scaler is None:
+            with quiet():
+                scaler = Scaler(self, data)
+                scaler.initialize()
+                scaler.refine_lbfgs()
+        d_min = float(data.resolution.min())
+        gridsize = data.spacegroup.suggest_grid_size(
+            data.cell.compute_grid_size(d_min, oversampling=rules.sampling)
+        )
+        difference, density = (
+            Map(
+                data,
+                self,
+                gridsize=gridsize,
+                map_type=map_type,
+                scaler=scaler,
+                sigma_a=sigma_a,
+                exclude_free=True,
+                fill_free=fill_free,
+            ).calculate()
+            for map_type, fill_free in (
+                ("mFo-DFc", False),
+                ("2mFo-DFc", rules.fill_free),
+            )
+        )
+        return pick_waters(self, difference, density, rules)
+
+    def solvate(
+        self,
+        data: "ReflectionData",
+        rules: Optional["WaterPickingRules"] = None,
+        scaler: Optional["Scaler"] = None,
+        sigma_a: Optional["SigmaAEstimate"] = None,
+    ) -> "ModelFT":
+        """Add the water oxygens :meth:`pick_waters` finds to this model, in place.
+
+        Each new water is an ``HOH`` oxygen in a chain the model does not use, with
+        occupancy 1 and the mean B of the model's non-water, non-hydrogen atoms
+        (phenix.refine's choice for new waters). They go in through
+        :meth:`~torchref.model.model.Model.add_atoms`: the context's hydrogen policy
+        applies to them, and everything sized to the atom table is replaced, so an
+        optimizer or ``LossState`` over this model is stale afterwards. For a
+        solvated copy, call it on :meth:`copy`.
+
+        Parameters
+        ----------
+        data, rules, scaler, sigma_a
+            As in :meth:`pick_waters`.
 
         Returns
         -------
         ModelFT
-            This model's atoms followed by the new waters.
-        """
-        # maps builds on model, so the picker cannot be imported at module level.
-        from torchref.maps.water_picking import pick_waters
+            Self, for chaining.
 
-        picks = pick_waters(self, data, rules=rules, scaler=scaler, sigma_a=sigma_a)
-        atoms = self.to_dataframe()
-        waters = _water_rows(atoms, picks.xyz.detach().cpu().numpy())
-        return self._derive(pd.concat([atoms, waters], ignore_index=True))
+        Raises
+        ------
+        ValueError
+            If no single-character chain id is free for the waters.
+        """
+        picks = self.pick_waters(data, rules=rules, scaler=scaler, sigma_a=sigma_a)
+        n = len(picks.xyz)
+        topology = self.ctx.topology
+        used = set(topology.residues.chain.tolist())
+        candidates = "WSZ" + string.ascii_letters + string.digits
+        chain = next((c for c in candidates if c not in used), None)
+        if chain is None:
+            raise ValueError("No single-character chain id is free for the new waters.")
+        heavy = ~(topology.is_water | topology.atoms.is_hydrogen.cpu().numpy())
+        b = self._b_eq().detach()[torch.as_tensor(heavy, device=self.device)].mean()
+        identity = {
+            "name": np.full(n, "O"),
+            "element": np.full(n, "O"),
+            "resname": np.full(n, "HOH"),
+            "chain": np.full(n, chain),
+            "resseq": np.arange(1, n + 1),
+            "is_hetatm": np.ones(n, dtype=bool),
+        }
+        return self.add_atoms(identity, picks.xyz, b=float(b))
 
     def state_dict(self, destination=None, prefix="", keep_vars=False):
         """
@@ -821,41 +909,3 @@ class ModelFT(CachedForwardMixin, Model):
                 self.explicit_gridsize = legacy
         return super()._restorable_entries(state_dict)
 
-
-def _water_rows(atoms: pd.DataFrame, xyz: np.ndarray) -> pd.DataFrame:
-    """Atom-table rows, in ``atoms``' layout, for water oxygens at ``xyz`` (n, 3) in Å.
-
-    The waters get a chain id ``atoms`` does not use and B equal to the mean of its
-    non-water, non-hydrogen atoms, phenix.refine's choice for new waters.
-    """
-    used = set(atoms["chainid"])
-    candidates = "WSZ" + string.ascii_uppercase + string.ascii_lowercase + string.digits
-    chain = next((c for c in candidates if c not in used), None)
-    if chain is None:
-        raise ValueError("No single-character chain id is free for the new waters.")
-    heavy = (atoms["resname"] != "HOH") & ~atoms["element"].isin(["H", "D"])
-    n = len(xyz)
-    rows = pd.DataFrame(
-        {
-            "ATOM": "HETATM",
-            "serial": atoms["serial"].max() + 1 + np.arange(n),
-            "name": "O",
-            "altloc": "",
-            "resname": "HOH",
-            "chainid": chain,
-            "resseq": np.arange(1, n + 1),
-            "icode": "",
-            "x": xyz[:, 0],
-            "y": xyz[:, 1],
-            "z": xyz[:, 2],
-            "occupancy": 1.0,
-            "tempfactor": atoms.loc[heavy, "tempfactor"].mean(),
-            "element": "O",
-            "charge": 0,
-            "anisou_flag": False,
-            **{u: np.nan for u in ("u11", "u22", "u33", "u12", "u13", "u23")},
-            "index": atoms["index"].max() + 1 + np.arange(n),
-        },
-        columns=atoms.columns,
-    )
-    return rows.astype(atoms.dtypes.to_dict())

@@ -185,8 +185,9 @@ class ADPLocalityTarget(ADPTarget):
         recompute_neighbors : bool, optional
             Rebuild the k-nearest-neighbor list before evaluating the loss.
             Default is False; the list is also rebuilt automatically when no
-            cache exists or it lives on a different device than the model, and by
-            :meth:`maintenance` once the coordinates move.
+            cache exists, it lives on a different device than the model or the model
+            has a different number of atoms, and by :meth:`maintenance` once the
+            coordinates move.
 
         Returns
         -------
@@ -194,9 +195,11 @@ class ADPLocalityTarget(ADPTarget):
             Scalar loss (the summed weighted squared log-B differences).
         """
         model_device = self.model.xyz().device
-        cache_stale = (
-            self._neighbor_indices is not None
-            and self._neighbor_indices.device != model_device
+        # A list for another atom count indexes the wrong atoms: the model gained or
+        # lost some since it was built.
+        cache_stale = self._neighbor_indices is not None and (
+            self._neighbor_indices.device != model_device
+            or self._neighbor_indices.shape[0] != self.model.n_atoms
         )
         if recompute_neighbors or self._neighbor_indices is None or cache_stale:
             self._build_neighbor_list()

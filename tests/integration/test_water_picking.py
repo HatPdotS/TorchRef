@@ -1,54 +1,62 @@
-"""Water picking on a deposited structure: ModelFT.solvate and pick_waters on 1DAW."""
+"""Water picking on a deposited structure: ModelFT.pick_waters and solvate on 1DAW."""
 
 import numpy as np
 import pytest
 import torch
 
 from torchref.io import ReflectionData
-from torchref.maps import WaterPickingRules, pick_waters
-from torchref.maps.peaks import nearest_images
-from torchref.model.model_ft import ModelFT
+from torchref.model import ModelFT, WaterPickingRules
+from torchref.scaling import Scaler
+from torchref.topology.contacts import nearest_images
 
 
 @pytest.fixture(scope="module")
 def stripped(sample_structure_pair):
-    """1DAW without its waters, the deposited water sites and the data."""
+    """1DAW without its waters, the deposited water sites, the data and a scaler."""
     model = ModelFT().load_cif(str(sample_structure_pair["model"]))
     data = ReflectionData().load_mtz(str(sample_structure_pair["reflections"]))
-    is_water = torch.as_tensor(np.asarray(model.ctx.topology.atoms.resname) == "HOH")
-    deposited = model.xyz().detach()[is_water]
-    return model.select("not resname HOH"), deposited, data
+    deposited = model.xyz().detach()[torch.as_tensor(model.ctx.topology.is_water)]
+    model.remove_atoms("resname HOH")
+    scaler = Scaler(model, data)
+    scaler.initialize()
+    scaler.refine_lbfgs()
+    return model, deposited, data, scaler
 
 
 @pytest.fixture(scope="module")
 def solvated(stripped):
-    """The stripped model after ``solvate``."""
-    protein, _, data = stripped
-    return protein.solvate(data)
+    """A copy of the stripped model after ``solvate``."""
+    protein, _, data, scaler = stripped
+    return protein.copy().solvate(data, scaler=scaler)
 
 
 @pytest.mark.integration
-def test_solvate_adds_waters_and_leaves_the_model(stripped, solvated):
+def test_solvate_adds_waters_in_place(stripped, solvated):
     """The new atoms are single-oxygen HOH in a chain of their own, appended after the
-    original atoms, which keep their positions; the original model is unchanged."""
-    protein, _, _ = stripped
-    n = len(protein.xyz())
-    assert len(solvated.xyz()) > n
-    table = solvated.to_dataframe()
-    new = table.iloc[n:]
-    assert (new["resname"] == "HOH").all() and (new["element"] == "O").all()
-    assert new["chainid"].nunique() == 1
-    assert new["chainid"].iloc[0] not in set(table["chainid"].iloc[:n])
+    original atoms, which keep their positions; the model it was copied from is
+    unchanged, and the solvated one computes structure factors for all its atoms."""
+    protein, _, data, _ = stripped
+    n = protein.n_atoms
+    assert solvated.n_atoms > n
+    identity = solvated.ctx.topology.columns()
+    assert (identity["resname"][n:] == "HOH").all()
+    assert (identity["element"][n:] == "O").all()
+    assert len(set(identity["chain"][n:])) == 1
+    assert identity["chain"][n] not in set(identity["chain"][:n])
     torch.testing.assert_close(solvated.xyz()[:n].detach(), protein.xyz().detach())
     assert len(protein.xyz()) == n
+    with torch.no_grad():
+        with_waters = data.structure_factors(solvated, cached=False)
+        without = data.structure_factors(protein, cached=False)
+    assert not torch.allclose(with_waters, without)
 
 
 @pytest.mark.integration
 def test_solvate_rediscovers_deposited_waters(stripped, solvated):
     """Nearly every picked water sits within 1 Å of a deposited one, and a large part
     of the deposited waters are found again (1DAW at 2.05 Å: 95 % and 46 %)."""
-    protein, deposited, data = stripped
-    new = solvated.xyz().detach()[len(protein.xyz()) :]
+    protein, deposited, data, _ = stripped
+    new = solvated.xyz().detach()[protein.n_atoms :]
     at_deposited = nearest_images(new, deposited, data.cell, data.spacegroup, 1.0)
     recovered = nearest_images(deposited, new, data.cell, data.spacegroup, 1.0)
     assert np.isfinite(at_deposited.distance).mean() > 0.85
@@ -57,17 +65,46 @@ def test_solvate_rediscovers_deposited_waters(stripped, solvated):
 
 @pytest.mark.integration
 def test_higher_cutoff_picks_fewer_waters(stripped):
-    """A higher peak cutoff picks fewer waters, all above it, and no stage adds sites."""
-    protein, _, data = stripped
-    default = pick_waters(protein, data)
-    strict = pick_waters(protein, data, rules=WaterPickingRules(cutoff=4.0))
+    """A higher peak cutoff picks fewer waters, all above it, and no stage adds sites;
+    picking leaves the model as it was."""
+    protein, _, data, scaler = stripped
+    n = protein.n_atoms
+    default = protein.pick_waters(data, scaler=scaler)
+    strict = protein.pick_waters(
+        data, rules=WaterPickingRules(cutoff=4.0), scaler=scaler
+    )
     assert len(strict.xyz) < len(default.xyz)
     counts = list(strict.counts.values())
     assert counts == sorted(counts, reverse=True)
     assert (strict.height >= 4.0).all()
+    assert protein.n_atoms == n
 
 
-def test_rules_reject_an_unknown_hbond_rule():
-    """Only the two documented hydrogen-bond rules are accepted."""
-    with pytest.raises(ValueError, match="hbond_rule"):
-        WaterPickingRules(hbond_rule="closest")
+@pytest.mark.integration
+def test_a_refinement_continues_on_the_solvated_model(sample_structure_pair):
+    """Removing and picking waters on a refinement's model in place leaves the
+    refinement usable: after ``reset_loss_state`` it steps over the new atom set --
+    targets that were built for the old one included -- and the picked waters lower
+    R_free."""
+    from torchref import LBFGSRefinement
+
+    refinement = LBFGSRefinement(
+        data_file=str(sample_structure_pair["reflections"]),
+        pdb=str(sample_structure_pair["model"]),
+    )
+    model, data = refinement.model, refinement.reflection_data
+    model.remove_atoms("resname HOH")
+    refinement.reset_loss_state()
+    refinement.refine(macro_cycles=1)
+    _, r_free_dry = refinement.get_rfactor()
+    n = model.n_atoms
+
+    model.solvate(data, scaler=refinement.scaler)
+    refinement.reset_loss_state()
+    assert refinement.model is model and model.n_atoms > n
+    refinement.refine_scaler()
+    _, r_free_wet = refinement.get_rfactor()
+    assert r_free_wet < r_free_dry
+    refinement.refine(macro_cycles=1)
+    assert torch.isfinite(model.xyz()).all()
+    assert refinement.get_rfactor()[1] < r_free_dry

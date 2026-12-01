@@ -10,7 +10,7 @@ cell, space group, atom identity and restraints.
 import logging
 import math
 import warnings
-from typing import TYPE_CHECKING, Iterable, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Iterable, List, Mapping, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -42,6 +42,13 @@ if TYPE_CHECKING:
     import pandas
 
 log = get_logger(__name__)
+
+
+def _as_numpy(values) -> np.ndarray:
+    """``values`` as a float64 array on the CPU, whatever it arrived as."""
+    if torch.is_tensor(values):
+        values = values.detach().cpu().numpy()
+    return np.asarray(values, dtype=np.float64)
 
 
 class Model(DeviceMovementMixin, DebugMixin, nn.Module):
@@ -1791,6 +1798,197 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
         return self._derive_from(
             self.ctx.topology, self._current_values(), hydrogens="add"
         )
+
+    def add_atoms(
+        self,
+        identity: Mapping[str, np.ndarray],
+        xyz: Union[torch.Tensor, np.ndarray],
+        b: Union[float, torch.Tensor, np.ndarray],
+        occupancy: Union[float, torch.Tensor, np.ndarray] = 1.0,
+    ) -> "Model":
+        """Add atoms to this model, in place.
+
+        The new atoms are isotropic. One naming an existing residue joins it, the
+        others follow the current atoms (see
+        :meth:`Topology.with_atoms <torchref.topology.topology.Topology.with_atoms>`),
+        and the context's hydrogen policy then applies as it does at load: ``"add"``
+        generates the hydrogens the new atoms lack, ``"strip"`` drops any they bring.
+        See :meth:`remove_atoms` for what an atom-set change replaces.
+
+        Parameters
+        ----------
+        identity : mapping
+            Per-atom identity arrays, each shape ``(M,)``: ``name``, ``element``,
+            ``chain``, ``resseq`` and ``resname``, optionally ``altloc``, ``icode``,
+            ``is_hetatm`` and ``charge``.
+        xyz : torch.Tensor or numpy.ndarray
+            Cartesian coordinates in Å, shape ``(M, 3)``.
+        b : float or torch.Tensor or numpy.ndarray
+            Isotropic B-factors in Å², one value or shape ``(M,)``.
+        occupancy : float or torch.Tensor or numpy.ndarray, default 1.0
+            Occupancies, one value or shape ``(M,)``.
+
+        Returns
+        -------
+        Model
+            Self, for chaining.
+
+        Raises
+        ------
+        RuntimeError
+            Before a structure is loaded, or while ``xyz`` is a rigid-body wrapper or
+            the ADPs are a node field.
+        ValueError
+            For identity columns that are missing or differ in length from ``xyz``.
+        """
+        self._require_per_atom_parameters("add atoms")
+        new_xyz = _as_numpy(xyz).reshape(-1, 3)
+        m = len(new_xyz)
+        if len(identity["name"]) != m:
+            raise ValueError(
+                f"identity names {len(identity['name'])} atoms, xyz holds {m}."
+            )
+        if m == 0:
+            return self
+        new = AtomValues(
+            xyz=new_xyz,
+            b=np.broadcast_to(_as_numpy(b), (m,)).copy(),
+            u=np.full((m, 6), np.nan),
+            occupancy=np.broadcast_to(_as_numpy(occupancy), (m,)).copy(),
+            aniso=np.zeros(m, dtype=bool),
+        )
+        n = self.n_atoms
+        topology, order = self.ctx.topology.with_atoms(identity)
+        values = self._current_values().concat(new).gather(order)
+        self._replace_atoms(topology, values, np.where(order < n, order, -1))
+        log.info(f"Added {m} atoms ({self.n_atoms} in total)")
+        return self
+
+    def remove_atoms(self, selection: Union[str, torch.Tensor, np.ndarray]) -> "Model":
+        """Remove atoms from this model, in place.
+
+        The remaining atoms keep their current values, their anisotropy and their
+        place in each refinable set (``xyz_mask`` ...); a parameter type frozen with
+        :meth:`freeze` stays frozen. Everything sized to the atom table is replaced:
+        the four parameter wrappers (so an optimizer or ``LossState`` built over the
+        old parameters is stale), the restraints, which rebuild on next access, and
+        the cached per-atom buffers. Occupancy groups are derived again from the
+        current values and riding frames from the bond graph. The context object, its
+        crystal and its settings stay. No hydrogens are generated: one whose parent
+        is removed stays unless the selection names it too.
+
+        Parameters
+        ----------
+        selection : str or torch.Tensor or numpy.ndarray
+            Phenix-style selection (see :meth:`get_selection_mask`) or a boolean mask
+            over the atoms, shape ``(n_atoms,)``. Matching nothing changes nothing.
+
+        Returns
+        -------
+        Model
+            Self, for chaining.
+
+        Raises
+        ------
+        RuntimeError
+            Before a structure is loaded, or while ``xyz`` is a rigid-body wrapper or
+            the ADPs are a node field.
+        ValueError
+            If the selection matches every atom, or a mask has the wrong length.
+        """
+        self._require_per_atom_parameters("remove atoms")
+        if isinstance(selection, str):
+            remove = self.get_selection_mask(selection).cpu().numpy()
+        else:
+            remove = _as_numpy(selection).astype(bool)
+            if remove.shape != (self.n_atoms,):
+                raise ValueError(
+                    f"The mask has shape {remove.shape}, the model {self.n_atoms} atoms."
+                )
+        n_removed = int(remove.sum())
+        if n_removed == 0:
+            return self
+        if n_removed == self.n_atoms:
+            raise ValueError("The selection matches every atom of the model.")
+        topology, kept = self.ctx.topology.without_atoms(remove)
+        values = self._current_values().gather(kept)
+        self._replace_atoms(topology, values, kept, complete_hydrogens=False)
+        log.info(f"Removed {n_removed} atoms ({self.n_atoms} left)")
+        return self
+
+    def _require_per_atom_parameters(self, action: str) -> None:
+        """Raise unless the wrappers hold one row per atom, which an atom-set change
+        rebuilds them from."""
+        from torchref.model.rigid_xyz import RigidXYZTensor
+
+        if not self.ctx.initialized:
+            raise RuntimeError(f"Load a structure before trying to {action}.")
+        if isinstance(self.xyz, RigidXYZTensor):
+            raise RuntimeError(
+                f"Cannot {action} while xyz is a rigid-body wrapper: call "
+                "restore_xyz_from_rigid() first."
+            )
+        if self.adp_is_field:
+            raise RuntimeError(
+                f"Cannot {action} while the ADPs are a node field: call "
+                "set_adp_mode('isotropic') or 'anisotropic' first."
+            )
+
+    def _replace_atoms(
+        self,
+        topology,
+        values: AtomValues,
+        origin: np.ndarray,
+        complete_hydrogens: bool = True,
+    ) -> None:
+        """Install a new atom set on this model, keeping the model and its context.
+
+        Parameters
+        ----------
+        topology : Topology
+            Node-only identity of the new atom set.
+        values : AtomValues
+            Its values, row-aligned with ``topology``.
+        origin : numpy.ndarray
+            Current row of each new atom, shape ``(N_new,)``; -1 for an atom the
+            model does not have yet. Refinable-set membership follows it.
+        complete_hydrogens : bool, default True
+            See :meth:`ModelContext.replace_atoms`.
+        """
+        sets = {
+            target: getattr(self, f"{target}_mask").detach().cpu().numpy()
+            for target in self.PARAM_TYPES
+        }
+        # freeze() empties a wrapper's refinable split and leaves its set alone, so an
+        # empty split under a non-empty set is a parameter type frozen by hand.
+        frozen = {
+            target: bool(sets[target].any())
+            and not bool(getattr(self, target).refinable_mask.any())
+            for target in self.PARAM_TYPES
+        }
+        self._invalidate_atom_derived_caches()
+        values, rows = self.ctx.replace_atoms(
+            topology, values, self.dtype_float, complete_hydrogens=complete_hydrogens
+        )
+        self._install_parameters(values)
+
+        origin = np.asarray(origin, dtype=np.int64)[rows]
+        carried = origin >= 0
+        for target in self.PARAM_TYPES:
+            mask = getattr(self, f"{target}_mask").detach().cpu().numpy().copy()
+            mask[carried] = sets[target][origin[carried]]
+            setattr(
+                self,
+                f"{target}_mask",
+                torch.as_tensor(mask, dtype=torch.bool, device=self.device),
+            )
+            if frozen[target]:
+                self.freeze(target)
+            else:
+                self.unfreeze(target)
+        self._repoint_coordinate_accessors()
+        if hasattr(self, "reset_cache"):
+            self.reset_cache()
 
     def state_dict(self, destination=None, prefix="", keep_vars=False):
         """
