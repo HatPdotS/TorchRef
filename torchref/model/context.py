@@ -9,7 +9,9 @@ by :meth:`ModelContext.from_atoms`, which splits it into the topology and the
 builds the same pair from chains of residue names, before any coordinates exist; every
 other way of making a model goes through :meth:`ModelContext.derive`, and a model that
 gains or loses atoms keeps its context and has
-:meth:`ModelContext.replace_atoms` swap the topology under it.
+:meth:`ModelContext.replace_atoms` swap the topology under it. The topology object is
+therefore the version of the atom set, and :func:`atom_set` hands it out as the key
+for anything built over a model's atoms.
 
 Mutable by design; prefer :meth:`ModelContext.copy` over editing in place.
 """
@@ -116,6 +118,30 @@ def check_hydrogen_policy(hydrogens: str, hydrogen_mode: str) -> None:
             "hydrogen_mode='riding' requires hydrogens='keep' or 'add': you threw "
             "the hydrogens overboard and then asked them to ride."
         )
+
+
+def atom_set(model) -> Optional["Topology"]:
+    """The object whose identity is the version of ``model``'s atom set.
+
+    A context's topology is replaced, never edited, on every change of the atoms
+    (:meth:`ModelContext.replace_atoms`, a load), while the model and the context
+    stay the same objects. State built over a model's atoms -- row indices, per-atom
+    tables, a mask of the cell -- is therefore keyed on it with
+    :class:`~torchref.utils.caching.IdentityKey`, and nobody who changes the atom
+    set has an invalidation to remember.
+
+    Parameters
+    ----------
+    model : Model
+        Any model. One without a single context (a collection of models) has no
+        one atom set and gives None.
+
+    Returns
+    -------
+    Topology or None
+        ``model.ctx.topology``, or None before a structure is loaded.
+    """
+    return getattr(getattr(model, "ctx", None), "topology", None)
 
 
 def _copy_links(links):
@@ -1071,6 +1097,7 @@ class ModelContext(DeviceMixin):
 __all__ = [
     "ModelContext",
     "AtomValues",
+    "atom_set",
     "HYDROGEN_SOURCES",
     "HYDROGEN_MODES",
     "check_hydrogen_policy",

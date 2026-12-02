@@ -16,7 +16,9 @@ import torch
 
 from torchref.experimental.mm import CrystalLayout, OpenMMAdapter
 from torchref.experimental.mm.adapter import DEFAULT_FORCEFIELD
+from torchref.model.context import atom_set
 from torchref.refinement.targets.base import ModelTarget
+from torchref.utils.caching import IdentityKey
 from torchref.utils.stats import (
     VERBOSITY_DEBUG,
     VERBOSITY_DETAILED,
@@ -127,11 +129,25 @@ class AmberTarget(ModelTarget):
             platform=platform,
             max_force=max_force,
         )
+        self._system_key = IdentityKey(atom_set(model))
 
     def forward(self) -> torch.Tensor:
-        """AMBER energy in kJ/mol per asymmetric unit, per atom if normalised."""
+        """AMBER energy in kJ/mol per asymmetric unit, per atom if normalised.
+
+        Raises
+        ------
+        RuntimeError
+            Without a model, or once the model's atom set is no longer the one the
+            OpenMM system was built over: the system is not rebuilt, so build a new
+            target.
+        """
         if self.adapter is None:
             raise RuntimeError("AmberTarget was built without a model")
+        if not self._system_key.matches(atom_set(self._model)):
+            raise RuntimeError(
+                "The model's atom set changed since this AmberTarget built its OpenMM "
+                "system; build a new AmberTarget over the model."
+            )
         energy = self.adapter.energy(self._model.xyz()) / self.adapter.layout.n_copies
         if self._normalize:
             energy = energy / self.adapter.n_model_atoms

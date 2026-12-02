@@ -885,6 +885,7 @@ class ModelFT(CachedForwardMixin, Model):
         for old, new in (("A", "_A"), ("B", "_B")):
             if old in state_dict and new not in state_dict:
                 state_dict[new] = state_dict.pop(old)
+        self._settle_atom_buffers()
         for name in ("_A", "_B"):
             if state_dict.get(name) is not None and self.ctx.topology is not None:
                 self.register_buffer(

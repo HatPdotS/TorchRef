@@ -166,5 +166,65 @@ def test_an_equal_count_swap_is_seen_by_state_keyed_on_the_topology(model):
 
     stale = target._neighbor_indices
     target()
-    assert target._neighbor_topology is model.ctx.topology
+    assert target._neighbor_key.matches(model.ctx.topology)
     assert target._neighbor_indices is not stale
+
+
+def test_per_atom_buffers_follow_the_atom_set(model):
+    """The lazily built per-atom buffers -- radii, atomic numbers, scattering
+    parameters -- describe the present atoms after an edit, with nothing cleared by
+    hand, and a copy keeps the buffers cloned for it."""
+    n = model.n_atoms
+    radii, z = model.get_vdw_radii(), model.Z
+    model._build_parametrization()
+    duplicate = model.copy()
+    assert duplicate._A is not None and len(duplicate._A) == n
+
+    model.add_atoms(WATERS, WATER_XYZ, b=25.0)
+    assert len(model.get_vdw_radii()) == len(model.Z) == n + 2
+    torch.testing.assert_close(model.get_vdw_radii()[:n], radii)
+    assert model.Z[-2:].tolist() == [8, 8] and torch.equal(model.Z[:n], z)
+    model._build_parametrization()
+    assert len(model._A) == n + 2
+    assert set(model.state_dict()["_A"].shape[:1]) == {n + 2}
+
+
+def test_bond_pair_lists_follow_the_restraints(model):
+    """The SIMU pair list is kept while the model's restraints are the object it was
+    built from, and rebuilt over the new restraints once the atom set changed."""
+    from torchref.refinement.targets.adp.similarity import ADPSimilarityTarget
+
+    target = ADPSimilarityTarget(model)
+    pairs = target._get_pair_indices()
+    assert target._get_pair_indices() is pairs
+
+    waters = model.ctx.topology.select("resname HOH")
+    first = int(waters.nonzero()[0])
+    model.remove_atoms("chain A and resseq 10")
+    rebuilt = target._get_pair_indices()
+    assert rebuilt is not pairs
+    assert int(rebuilt.max()) < model.n_atoms and len(rebuilt) < len(pairs)
+    assert first > int(model.ctx.topology.select("resname HOH").nonzero()[0])
+    assert torch.isfinite(target())
+
+
+def test_the_solvent_mask_follows_the_atom_set(model, sample_structure_pair):
+    """A scaler's bulk-solvent term is recomputed over the present atoms after an
+    edit: the mask is keyed on the atom set, so F_calc matches a scaler whose
+    solvent was updated by hand."""
+    from torchref.io import ReflectionData
+    from torchref.scaling import Scaler
+
+    data = ReflectionData().load_mtz(str(sample_structure_pair["reflections"]))
+    scaler = Scaler(model, data)
+    scaler.initialize()
+    assert scaler.solvent.mask_is_current()
+
+    model.remove_atoms("resname HOH")
+    assert not scaler.solvent.mask_is_current()
+    with torch.no_grad():
+        keyed = scaler(data.structure_factors(model, cached=False))
+        assert scaler.solvent.mask_is_current()
+        scaler.update_solvent()
+        by_hand = scaler(data.structure_factors(model, cached=False))
+    torch.testing.assert_close(keyed, by_hand)

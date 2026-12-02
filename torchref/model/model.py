@@ -34,6 +34,7 @@ from torchref.model.parameter_wrappers import (
     PositiveMixedTensor,
 )
 from torchref.symmetry import Cell, SpaceGroup
+from torchref.utils.caching import IdentityKey
 from torchref.utils.debug_utils import DebugMixin
 from torchref.utils.device_mixin import DeviceMovementMixin
 from torchref.utils.utils import sanitize_pdb_dataframe
@@ -132,6 +133,8 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
         # whichever object owns the tensors.
         self.dtype_float = dtype_float
         self.device = device
+        # The atom set the lazily built per-atom buffers describe.
+        self._atom_buffers_key = IdentityKey()
 
         # Settings only until a structure is loaded, which replaces the context with
         # one built by ``ModelContext.from_atoms``.
@@ -175,11 +178,12 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
         """Atoms that enter Fcalc, or None when every atom does.
 
         Boolean ``(N,)`` over the atom table. Built lazily as the ``_heavy_atom_mask``
-        buffer, which is dropped with the other per-atom caches when the atom set
-        changes, so it never outlives the table it was built for.
+        buffer, which is keyed on the topology with the other per-atom buffers, so
+        it never outlives the table it was built for.
         """
         if self.ctx.hydrogens_in_xray or self.ctx.topology is None:
             return None
+        self._settle_atom_buffers()
         if getattr(self, "_heavy_atom_mask", None) is None:
             self.register_buffer(
                 "_heavy_atom_mask",
@@ -337,6 +341,7 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
 
         Unknown elements map to 0.
         """
+        self._settle_atom_buffers()
         if hasattr(self, "_Z") and self._Z is not None:
             return self._Z
 
@@ -368,6 +373,7 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
         Called lazily on first access to the scattering parameters; the buffers are
         kept until the atom set changes.
         """
+        self._settle_atom_buffers()
         if getattr(self, "_A", None) is not None:
             return
 
@@ -481,15 +487,20 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
         "_heavy_atom_mask",
     )
 
-    def _invalidate_atom_derived_caches(self) -> None:
-        """Drop the lazily-cached per-atom buffers.
+    def _settle_atom_buffers(self) -> None:
+        """Drop the lazily built per-atom buffers unless they describe ``ctx.topology``.
 
-        Each is returned as-is once built, so a load that changes the atom count would
-        otherwise reuse buffers sized for a different atom count.
+        They are keyed on the topology rather than cleared by whoever changes the
+        atom set. Each builder settles before it reuses a buffer, and
+        :meth:`_install_parameters` settles too, so ``state_dict()`` and a device
+        move never see buffers of an atom set the model no longer has.
         """
+        if self._atom_buffers_key.matches(self.ctx.topology):
+            return
         for name in self._ATOM_DERIVED_BUFFERS:
             if hasattr(self, name):
                 delattr(self, name)
+        self._atom_buffers_key = IdentityKey(self.ctx.topology)
 
     def load(self, reader):
         """
@@ -508,7 +519,6 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
             Self, for method chaining.
         """
         pdb, cell, spacegroup = reader()
-        self._invalidate_atom_derived_caches()
         self.ctx, values = ModelContext.from_atoms(
             pdb,
             cell,
@@ -548,6 +558,7 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
         restoring = state is not None
         state = {} if state is None else state
 
+        self._settle_atom_buffers()
         self.register_buffer(
             "aniso_flag",
             torch.as_tensor(values.aniso, dtype=torch.bool, device=self.device),
@@ -781,6 +792,7 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
         """
         from torchref.topology.nonbonded import vdw_radii_for_elements
 
+        self._settle_atom_buffers()
         if hasattr(self, "vdw_radii"):
             return self.vdw_radii
         vdw_radii = vdw_radii_for_elements(self.ctx.topology.atoms.element)
@@ -815,6 +827,8 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
             raise RuntimeError("Cannot copy an uninitialized Model. Load data first.")
 
         duplicate = self._spawn(self.ctx.copy())
+        # The cloned per-atom buffers describe the copied topology.
+        duplicate._settle_atom_buffers()
         for name, buffer in self._buffers.items():
             if buffer is not None:
                 duplicate.register_buffer(name, buffer.clone().detach())
@@ -1966,7 +1980,6 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
             and not bool(getattr(self, target).refinable_mask.any())
             for target in self.PARAM_TYPES
         }
-        self._invalidate_atom_derived_caches()
         values, rows = self.ctx.replace_atoms(
             topology, values, self.dtype_float, complete_hydrogens=complete_hydrogens
         )

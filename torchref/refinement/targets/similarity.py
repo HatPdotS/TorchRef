@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Dict
 from torchref._logging import get_logger
 from .base import Target
 from torchref.config import get_int_dtype
+from torchref.model.context import atom_set
+from torchref.utils.caching import IdentityKey
 from torchref.utils.stats import (
     VERBOSITY_DEBUG,
     VERBOSITY_DETAILED,
@@ -74,6 +76,8 @@ class CoordinateSimilarityTarget(Target):
         self.register_buffer(
             "_idx_light", torch.zeros(0, dtype=get_int_dtype(), device=self.device)
         )
+        # The two atom sets the map pairs; either model changing its atoms rebuilds it.
+        self._atom_map_key = IdentityKey()
         if model_dark is not None and model_light is not None:
             self._build_atom_map()
 
@@ -103,6 +107,10 @@ class CoordinateSimilarityTarget(Target):
         Warns when nothing matches or fewer than 90% of atoms do.
         """
         import pandas as pd
+
+        self._atom_map_key = IdentityKey(
+            atom_set(self._model_dark), atom_set(self._model_light)
+        )
 
         def identity(model):
             columns = model.ctx.topology.columns()
@@ -183,6 +191,10 @@ class CoordinateSimilarityTarget(Target):
         """Spike-and-slab similarity loss, summed over matched atom pairs (0.0 if
         none matched). The dark model's coordinates and B-factors are detached.
         """
+        if not self._atom_map_key.matches(
+            atom_set(self._model_dark), atom_set(self._model_light)
+        ):
+            self._build_atom_map()
         if len(self._idx_dark) == 0:
             # ``self.device``, not ``self._alpha.device``: an empty target must
             # still hand back a loss on the refinement's device.
