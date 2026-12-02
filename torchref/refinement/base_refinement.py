@@ -708,17 +708,18 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
         first access and reused across refinement cycles (targets registered once,
         weights re-applied).
 
-        Rebuilt, with the logger, once the model's atom set has changed
-        (:meth:`Model.add_atoms <torchref.model.model.Model.add_atoms>`,
-        ``remove_atoms``, ``solvate``, a reload): the old state holds the parameters
-        of the atoms that were there before.
+        Targets hold the model and keep their own per-atom state current, so the
+        state survives a change of the model's atom set (:meth:`Model.add_atoms
+        <torchref.model.model.Model.add_atoms>`, ``remove_atoms``, ``solvate``) with
+        its weights and logger. Only the parameter leaves it probed belong to the
+        atoms that were there before, and are probed again: one forward per target.
         """
-        topology = self._model_topology()
-        if self._loss_state is not None and topology is not self._loss_state_topology:
-            self.reset_loss_state()
         if self._loss_state is None:
             self._loss_state = self._create_loss_state()
-            self._loss_state_topology = topology
+            self._loss_state_topology = self._model_topology()
+        elif self._model_topology() is not self._loss_state_topology:
+            self._loss_state_topology = self._model_topology()
+            self._loss_state.refresh_loss_leaves()
         return self._loss_state
 
     def _model_topology(self):

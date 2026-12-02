@@ -84,8 +84,8 @@ def test_higher_cutoff_picks_fewer_waters(stripped):
 def test_a_refinement_continues_on_the_solvated_model(sample_structure_pair):
     """Removing and picking waters on a refinement's model in place leaves the
     refinement usable with no reset by the caller: it steps over the new atom set --
-    targets that were built for the old one included -- and the picked waters lower
-    R_free."""
+    targets that were built for the old one included -- on the same loss state, whose
+    parameter leaves are the new atoms', and the picked waters lower R_free."""
     from torchref import LBFGSRefinement
 
     refinement = LBFGSRefinement(
@@ -96,10 +96,13 @@ def test_a_refinement_continues_on_the_solvated_model(sample_structure_pair):
     model.remove_atoms("resname HOH")
     refinement.refine(macro_cycles=1)
     _, r_free_dry = refinement.get_rfactor()
-    n = model.n_atoms
+    n, state = model.n_atoms, refinement.loss_state
 
     model.solvate(data, scaler=refinement.scaler)
     assert refinement.model is model and model.n_atoms > n
+    assert refinement.loss_state is state
+    live = {id(p) for p in model.parameters()}
+    assert any(id(leaf) in live for leaf in state.active_parameters())
     refinement.refine_scaler()
     _, r_free_wet = refinement.get_rfactor()
     assert r_free_wet < r_free_dry
