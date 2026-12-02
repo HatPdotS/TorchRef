@@ -287,6 +287,7 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
 
         # Persistent state and logger (created lazily)
         self._loss_state: Optional[LossState] = None
+        self._loss_state_topology = None
         self._logger: Optional[Logger] = None
 
         # Static weighting scheme holding the default group base weights. This
@@ -705,10 +706,29 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
     def loss_state(self) -> LossState:
         """The persistent :class:`~torchref.refinement.loss_state.LossState`, created on
         first access and reused across refinement cycles (targets registered once,
-        weights re-applied)."""
+        weights re-applied).
+
+        Rebuilt, with the logger, once the model's atom set has changed
+        (:meth:`Model.add_atoms <torchref.model.model.Model.add_atoms>`,
+        ``remove_atoms``, ``solvate``, a reload): the old state holds the parameters
+        of the atoms that were there before.
+        """
+        topology = self._model_topology()
+        if self._loss_state is not None and topology is not self._loss_state_topology:
+            self.reset_loss_state()
         if self._loss_state is None:
             self._loss_state = self._create_loss_state()
+            self._loss_state_topology = topology
         return self._loss_state
+
+    def _model_topology(self):
+        """The topology the model's parameters are laid out over, or None.
+
+        A topology is replaced, never edited, so its identity is the version of the
+        atom set. Models without one context (collections) report None and are
+        never seen to change.
+        """
+        return getattr(getattr(self.model, "ctx", None), "topology", None)
 
     @property
     def logger(self) -> Logger:

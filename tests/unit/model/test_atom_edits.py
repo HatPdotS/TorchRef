@@ -141,3 +141,30 @@ def test_atom_edits_refuse_collapsed_parametrizations(model):
         model.remove_atoms("resname HOH")
     model.restore_xyz_from_rigid()
     assert model.remove_atoms("resname HOH") is model
+
+
+def test_an_equal_count_swap_is_seen_by_state_keyed_on_the_topology(model):
+    """Removing atoms and adding as many leaves the atom count but not the topology
+    object, so a neighbour list built before the swap is rebuilt after it."""
+    from torchref.refinement.targets.adp.locality import ADPLocalityTarget
+
+    target = ADPLocalityTarget(model)
+    target()
+    before = model.ctx.topology
+    n = model.n_atoms
+    waters = model.ctx.topology.select("resname HOH").nonzero().flatten()[:3]
+    identity = {
+        key: np.asarray(value)[waters.cpu().numpy()]
+        for key, value in model.ctx.topology.columns().items()
+    }
+    xyz, b = model.xyz().detach()[waters] + 5.0, model.adp().detach()[waters]
+    mask = torch.zeros(n, dtype=torch.bool)
+    mask[waters.cpu()] = True
+    model.remove_atoms(mask)
+    model.add_atoms(identity, xyz, b)
+    assert model.n_atoms == n and model.ctx.topology is not before
+
+    stale = target._neighbor_indices
+    target()
+    assert target._neighbor_topology is model.ctx.topology
+    assert target._neighbor_indices is not stale

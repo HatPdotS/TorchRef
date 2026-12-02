@@ -83,7 +83,7 @@ def test_higher_cutoff_picks_fewer_waters(stripped):
 @pytest.mark.integration
 def test_a_refinement_continues_on_the_solvated_model(sample_structure_pair):
     """Removing and picking waters on a refinement's model in place leaves the
-    refinement usable: after ``reset_loss_state`` it steps over the new atom set --
+    refinement usable with no reset by the caller: it steps over the new atom set --
     targets that were built for the old one included -- and the picked waters lower
     R_free."""
     from torchref import LBFGSRefinement
@@ -94,13 +94,11 @@ def test_a_refinement_continues_on_the_solvated_model(sample_structure_pair):
     )
     model, data = refinement.model, refinement.reflection_data
     model.remove_atoms("resname HOH")
-    refinement.reset_loss_state()
     refinement.refine(macro_cycles=1)
     _, r_free_dry = refinement.get_rfactor()
     n = model.n_atoms
 
     model.solvate(data, scaler=refinement.scaler)
-    refinement.reset_loss_state()
     assert refinement.model is model and model.n_atoms > n
     refinement.refine_scaler()
     _, r_free_wet = refinement.get_rfactor()
