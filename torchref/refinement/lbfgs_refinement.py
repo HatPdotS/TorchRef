@@ -213,6 +213,11 @@ class LBFGSRefinement(Refinement):
         """
         if self.scaler is not None:
             self.scaler.update_solvent()
+        twin = getattr(self, "_twin", None)
+        if twin is not None and twin["refine"]:
+            # Before the scale fit: the estimate profiles out its own per-shell scale,
+            # while the scaler's fit needs the fraction it is told to twin with.
+            self.refine_twin_fraction()
         return self.refine_scaler()
 
     def refine(self, macro_cycles=5):

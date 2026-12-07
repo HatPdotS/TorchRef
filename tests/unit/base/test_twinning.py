@@ -1,0 +1,119 @@
+"""Twin-law parsing, the twin-mate index, the twin mixture and free-set leakage.
+
+Pinned: the law parser returns the integer matrix and rejects non-lattice and
+non-involutory operators; on a real hexagonal reflection list (6JZA, P6_2, law k,h,-l)
+every found mate is the canonical image of ``T h`` and the mate of the mate is the
+reflection itself; the mixture is exact at ``a = 0``, the identity on self-mapped
+reflections and differentiable through both terms; twin-aware free flags do not leak.
+"""
+
+import pytest
+import torch
+
+from torchref.base.reciprocal.twinning import (
+    build_twin_index,
+    parse_twin_law,
+    twin_free_leakage,
+    twin_mix,
+)
+
+pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(scope="module")
+def p62_data():
+    from torchref import ROOT_TORCHREF
+    from torchref.io import ReflectionData
+
+    data = ReflectionData()
+    data.load_mtz(f"{ROOT_TORCHREF}/tests/files/mtz/6JZA.mtz")
+    return data
+
+
+@pytest.mark.parametrize(
+    "expr, rows",
+    [
+        ("h,-k,-h-l", [[1, 0, 0], [0, -1, 0], [-1, 0, -1]]),
+        ("k,h,-l", [[0, 1, 0], [1, 0, 0], [0, 0, -1]]),
+        (" -H , -K , L ", [[-1, 0, 0], [0, -1, 0], [0, 0, 1]]),
+        ("-h,h+k,-l", [[-1, 0, 0], [1, 1, 0], [0, 0, -1]]),
+    ],
+)
+def test_parse_twin_law(expr, rows):
+    T = parse_twin_law(expr)
+    assert T.tolist() == rows
+    assert torch.equal(T @ T, torch.eye(3, dtype=T.dtype))
+
+
+@pytest.mark.parametrize(
+    "expr, match",
+    [
+        ("h,k", "three"),
+        ("h,2k,l", "determinant"),
+        ("k,l,h", "involution"),
+        ("h,k,x", "signed sum"),
+        ("h,,l", "signed sum"),
+    ],
+)
+def test_parse_twin_law_rejects(expr, match):
+    with pytest.raises(ValueError, match=match):
+        parse_twin_law(expr)
+
+
+def test_twin_index_maps_to_the_canonical_mate(p62_data):
+    hkl, sg = p62_data.hkl, p62_data.spacegroup
+    T = parse_twin_law("k,h,-l")
+    ti = build_twin_index(hkl, T, sg)
+    assert ti.found.float().mean() > 0.99
+
+    canon, _, _, _ = sg.canonicalize_hkl(hkl.cpu() @ T.T.to(hkl.dtype), sort=False)
+    found = ti.found.cpu()
+    idx = ti.index.cpu().long()
+    assert torch.equal(hkl.cpu()[idx][found], canon.to(hkl.dtype)[found])
+
+    both = found & found[idx]
+    assert torch.equal(idx[idx][both], torch.arange(len(hkl))[both])
+
+    own = idx == torch.arange(len(hkl))
+    assert torch.equal(ti.self_mapped.cpu(), own & found)
+    assert torch.equal(idx[~found], torch.arange(len(hkl))[~found])
+
+
+def test_twin_index_rejects_unreduced_lists(p62_data):
+    hkl = p62_data.hkl
+    T = parse_twin_law("k,h,-l")
+    with pytest.raises(ValueError, match="canonical ASU"):
+        build_twin_index(-hkl, T, p62_data.spacegroup)
+    with pytest.raises(ValueError, match="more than one row"):
+        build_twin_index(torch.cat([hkl, hkl]), T, p62_data.spacegroup)
+
+
+def test_twin_mix_exact_at_zero_and_identity_on_self_mapped(p62_data):
+    ti = build_twin_index(p62_data.hkl, parse_twin_law("k,h,-l"), p62_data.spacegroup)
+    I = torch.rand(len(ti.index), device=ti.index.device) * 100.0
+    assert twin_mix(I, ti.index, 0.0) is I
+    mixed = twin_mix(I, ti.index, 0.3)
+    assert torch.equal(mixed[ti.self_mapped], I[ti.self_mapped])
+    stacked = twin_mix(torch.stack([I, 2 * I]), ti.index, 0.3)
+    assert torch.allclose(stacked[1], 2 * mixed)
+
+
+def test_twin_mix_gradcheck():
+    g = torch.Generator().manual_seed(0)
+    index = torch.tensor([3, 2, 1, 0, 4])
+    I = torch.rand(5, generator=g, dtype=torch.float64, requires_grad=True)
+    a = torch.tensor(0.27, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(lambda x, f: twin_mix(x, index, f), (I, a))
+
+
+def test_twin_free_leakage(p62_data):
+    ti = build_twin_index(p62_data.hkl, parse_twin_law("k,h,-l"), p62_data.spacegroup)
+    n = len(ti.index)
+    g = torch.Generator().manual_seed(3)
+    free = (torch.rand(n, generator=g) < 0.1).to(ti.found.device)
+    frac, n_free = twin_free_leakage(free, ti.index, ti.found)
+    assert n_free > 0 and frac > 0.8
+
+    aware = free | (free[ti.index] & ti.found)
+    frac_aware, _ = twin_free_leakage(aware, ti.index, ti.found)
+    assert frac_aware == 0.0

@@ -553,6 +553,7 @@ UNCOVERED: Dict[str, str] = {
     "CollectionTwoMomentIntensityTarget": "needs a dataset collection",
     "CollectionMLTarget": "needs a dataset collection",
     "CollectionDifferenceIntensityTarget": "needs a dataset collection",
+    "CollectionTwinnedDifferenceIntensityTarget": "needs a dataset collection",
     "ADPSigdTarget": "needs a model with ADPs",
     "AngleTarget": "needs a model with restraints",
     "ChiralTarget": "needs a model with restraints",

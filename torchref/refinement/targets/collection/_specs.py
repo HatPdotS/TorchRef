@@ -30,6 +30,7 @@ from .intensity import CollectionTwoMomentIntensityTarget
 from .xray import (
     CollectionDifferenceIntensityTarget,
     CollectionDifferenceSigmaDTarget,
+    CollectionTwinnedDifferenceIntensityTarget,
     CollectionDifferenceTarget,
     CollectionMLTarget,
 )
@@ -136,6 +137,13 @@ COLLECTION_XRAY_TARGETS = CollectionXrayTargetTable(
             observable="intensity",
             doc="As 'difference' but on intensities, skipping the French-Wilson "
             "conversion that reshapes the weak tail.",
+        ),
+        CollectionXrayTargetSpec(
+            name="difference_twin_i",
+            target_cls=CollectionTwinnedDifferenceIntensityTarget,
+            observable="intensity",
+            doc="As 'difference_i' with the model intensities mixed by the twin law "
+            "before comparison, so twinned data are fitted without detwinning them.",
         ),
         CollectionXrayTargetSpec(
             name="difference_sd",

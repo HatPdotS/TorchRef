@@ -27,11 +27,13 @@ from typing import TYPE_CHECKING, Dict
 import torch
 
 from torchref.base.reciprocal import get_scattering_vectors
+from torchref.base.reciprocal.twinning import twin_mix
 from torchref.base.targets.xray_likelihoods import (
     complex_var_from_beta,
     gaussian_per_refl,
     rice_per_refl,
 )
+from torchref.config import get_int_dtype
 from torchref.refinement.model_error_estimation.difference_power import (
     DifferencePowerConfig,
     DifferencePowerEstimator,
@@ -40,7 +42,12 @@ from torchref.refinement.model_error_estimation.sigma_a import (
     SigmaAEstimator,
     epsilon_from_hkl,
 )
-from torchref.utils.stats import VERBOSITY_STANDARD, StatEntry, stat
+from torchref.utils.stats import (
+    VERBOSITY_DETAILED,
+    VERBOSITY_STANDARD,
+    StatEntry,
+    stat,
+)
 
 from ._util import common_geom
 from .base import (
@@ -177,6 +184,181 @@ class CollectionDifferenceIntensityTarget(CollectionDifferenceTarget):
 
     name: str = "difference_intensity_xray"
     observable: str = "intensity"
+
+
+# =========================================================================
+# CollectionTwinnedDifferenceIntensityTarget
+# =========================================================================
+
+
+class CollectionTwinnedDifferenceIntensityTarget(CollectionDifferenceIntensityTarget):
+    """The intensity difference target with the **model** twinned before comparison.
+
+    The data are left untouched. Detwinning the observations would amplify their noise
+    by ``sqrt((1-a)**2 + a**2) / (1-2a)`` and correlate the errors of twin mates, so the
+    prediction is mixed the way the measurement was::
+
+        I_model(h) <- (1 - a) I_model(h) + a I_model(T h)
+
+    **The order of the two mixtures matters.** A timepoint's model is already a coherent
+    mixture of the dark and light states at occupancy ``q`` (one unit cell and phase
+    origin, so structure factors add), which ``ModelCollection`` has applied by the time
+    this target sees anything. Twinning is incoherent (separate domains add as
+    intensities), so the chain is amplitude mixture, square, twin mixture. That is what
+    taking the parent's intensity and applying
+    :func:`~torchref.base.reciprocal.twinning.twin_mix` does.
+
+    A self-mapped reflection gathers its own value, so twinning is the identity on it.
+    Reflections whose mate was not measured cannot be predicted and are masked.
+
+    Parameters
+    ----------
+    dataset_collection, model_collection, scaler, use_work_set, use_set
+        As for :class:`CollectionDifferenceIntensityTarget`.
+    twin_index : torch.Tensor
+        ``(n_hkl,)`` mate rows on the collection's shared ASU list, from
+        :func:`~torchref.base.reciprocal.twinning.build_twin_index`.
+    twin_found : torch.Tensor, optional
+        ``(n_hkl,)`` bool, mate measured. Default: all True.
+    twin_fraction : float, optional
+        ``a`` in ``[0, 0.5]``. Default 0, which reproduces the untwinned row exactly.
+
+    Notes
+    -----
+    The fraction is a plain float, never an optimiser parameter. Fitted through this
+    target it is biased toward 0.5: a difference model's errors at ``h`` and ``T h`` are
+    independent, and mixing them always lowers the misfit. Estimate it from absolute
+    intensities with
+    :func:`~torchref.refinement.model_error_estimation.twin_fraction.estimate_twin_fraction`
+    and pass the result to :meth:`set_twin_fraction`. ``torchref.difference-refine
+    --refine-twin-fraction`` does exactly that.
+
+    It lives on the target rather than on
+    :class:`~torchref.model.model_collection.ModelCollection` because it describes the
+    crystal and the measurement, not the dark/light populations. Despite the name,
+    ``lambda_twin`` (activation dispersion) has nothing to do with it.
+    """
+
+    name: str = "difference_twin_intensity_xray"
+    observable: str = "intensity"
+
+    def __init__(
+        self,
+        dataset_collection: "DatasetCollection",
+        model_collection: "ModelCollection",
+        scaler: "ScalerBase" = None,
+        use_work_set: bool = True,
+        use_set: str = None,
+        *,
+        twin_index: torch.Tensor = None,
+        twin_found: torch.Tensor = None,
+        twin_fraction: float = 0.0,
+    ):
+        super().__init__(
+            dataset_collection,
+            model_collection,
+            scaler=scaler,
+            use_work_set=use_work_set,
+            use_set=use_set,
+        )
+        if twin_index is None:
+            raise ValueError(
+                "twin_index is required; build it with "
+                "torchref.base.reciprocal.twinning.build_twin_index on the collection's hkl"
+            )
+        n_hkl = len(dataset_collection.hkl)
+        if len(twin_index) != n_hkl:
+            raise ValueError(
+                f"twin_index has {len(twin_index)} entries but the collection carries "
+                f"{n_hkl} reflections"
+            )
+        dev = dataset_collection.hkl.device
+        if twin_found is None:
+            twin_found = torch.ones(n_hkl, dtype=torch.bool, device=dev)
+        self.register_buffer("_twin_index", twin_index.to(get_int_dtype()).to(dev))
+        self.register_buffer("_twin_found", twin_found.to(torch.bool).to(dev))
+        self._twin_fraction = 0.0
+        self.set_twin_fraction(twin_fraction)
+
+    @property
+    def twin_fraction(self) -> float:
+        """The twin fraction ``a`` in use."""
+        return self._twin_fraction
+
+    def set_twin_fraction(
+        self, value: float
+    ) -> "CollectionTwinnedDifferenceIntensityTarget":
+        """Set ``a``; it must lie in ``[0, 0.5]``."""
+        if not 0.0 <= float(value) <= 0.5:
+            raise ValueError(f"twin_fraction must lie in [0, 0.5], got {value}")
+        self._twin_fraction = float(value)
+        return self
+
+    def estimate_twin_fraction(self, apply: bool = True):
+        """Estimate ``a`` from the absolute intensities of every dataset this row fits.
+
+        Pools the observed intensities of the dark and every timepoint dataset against
+        their own untwinned model intensities, with free per-shell slopes and intercepts
+        per dataset; see
+        :func:`~torchref.refinement.model_error_estimation.twin_fraction.estimate_twin_fraction`
+        for why this, and not the gradient of this difference target, is unbiased.
+        Uses this row's subset (the work set by default) and its twin-mate mask.
+
+        Parameters
+        ----------
+        apply : bool, optional
+            Also set the estimate as this target's fraction. Default True.
+
+        Returns
+        -------
+        TwinFractionEstimate
+        """
+        from torchref.refinement.model_error_estimation.twin_fraction import (
+            estimate_twin_fraction,
+        )
+
+        dc = self._dataset_collection
+        keys = self._keys()
+        with torch.no_grad():
+            self._reset_model_caches()
+            obs, _ = self._stack_observations(keys)
+            I_calc = super()._stack_model(keys, recalc=True)
+            mask = dc.stack_masks(keys, use_set=self.use_set)
+            mask = mask & self._twin_found.unsqueeze(0) & torch.isfinite(obs)
+            cell = dc[keys[0]].cell
+            dss = (torch.norm(get_scattering_vectors(dc.hkl, cell), dim=1) ** 2).to(
+                I_calc.dtype
+            )
+            est = estimate_twin_fraction(
+                obs.to(I_calc.dtype), I_calc, self._twin_index, mask, dss
+            )
+        self._reset_model_caches()
+        if apply:
+            self.set_twin_fraction(est.twin_fraction)
+        return est
+
+    def _stack_model(self, keys, recalc: bool = False) -> torch.Tensor:
+        """The parent's intensity, twin-mixed."""
+        intensity = super()._stack_model(keys, recalc=recalc)
+        return twin_mix(intensity, self._twin_index, self._twin_fraction)
+
+    def _loss_inputs(self, recalc: bool = False):
+        """The parent's mask, narrowed to reflections whose twin mate was measured."""
+        ctx = super()._loss_inputs(recalc=recalc)
+        mask = ctx.mask & self._twin_found.unsqueeze(0)
+        return ctx._replace(mask=mask.all(dim=0, keepdim=True).expand_as(mask))
+
+    def _rfactor_amp(self, data, model) -> torch.Tensor:
+        """``sqrt((1-a) |Fc(h)|**2 + a |Fc(Th)|**2)``, the space the loss fits."""
+        amp = super()._rfactor_amp(data, model)
+        return torch.sqrt(twin_mix(amp**2, self._twin_index, self._twin_fraction))
+
+    def stats(self) -> Dict[str, StatEntry]:
+        """The parent's stats plus the twin fraction and the number of usable pairs."""
+        out = super().stats()
+        out["twin_fraction"] = stat(self._twin_fraction, VERBOSITY_STANDARD)
+        out["twin_pairs_used"] = stat(int(self._twin_found.sum()), VERBOSITY_DETAILED)
+        return out
 
 
 # =========================================================================

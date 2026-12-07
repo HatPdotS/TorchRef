@@ -221,6 +221,33 @@ Loss weights:
     add_adp_mode_arg(refine_group)
     add_wavelength_arg(refine_group)
 
+    twinning = parser.add_argument_group("Crystallographic twinning")
+    twinning.add_argument(
+        "--twin-law",
+        type=str,
+        default=None,
+        help="Reciprocal-space twin law of a two-domain twin, e.g. 'k,h,-l'. The model "
+        "intensity becomes (1-a) I(h) + a I(Th) in the target, the R-factors and the "
+        "scale fit; reflections whose mate is unmeasured are masked. Needs an x-ray "
+        "mode whose likelihood allows a mixed intensity: 'nll_i' (recommended, reads "
+        "I/SIGI), 'nll' or 'ls'.",
+    )
+    twinning.add_argument(
+        "--twin-fraction",
+        type=float,
+        default=0.0,
+        help="Twin fraction a in [0, 0.5]; the start value with --refine-twin-fraction. "
+        "Default 0.",
+    )
+    twinning.add_argument(
+        "--refine-twin-fraction",
+        action="store_true",
+        help="Estimate the twin fraction before refinement and at every scale refresh, "
+        "from the work-set intensities with a free scale and offset per resolution "
+        "shell -- a profile estimate, not a gradient step, which would be biased "
+        "toward 0.5 by model error.",
+    )
+
     res = parser.add_argument_group("Resolution")
     add_dmin_arg(res)
 
@@ -235,6 +262,31 @@ Loss weights:
     from torchref.utils.serialization import convert_to_serializable
 
     register_timing()
+
+    if args.twin_law is None and (args.twin_fraction or args.refine_twin_fraction):
+        print(
+            "Error: --twin-fraction/--refine-twin-fraction need --twin-law.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if not 0.0 <= args.twin_fraction <= 0.5:
+        print(
+            f"Error: --twin-fraction must lie in [0, 0.5] (got {args.twin_fraction}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    from torchref.refinement.targets.xray._specs import XRAY_TARGETS
+
+    if (
+        args.twin_law is not None
+        and not XRAY_TARGETS.by_name(args.xray_mode).target_cls.supports_twinning
+    ):
+        print(
+            f"Error: --xray-mode {args.xray_mode} cannot be twinned: its likelihood "
+            "describes one untwinned structure factor. Use --xray-mode nll_i (or nll/ls).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     # Parse weights
     manual_weights, weights_err = parse_weights(args.weights)
@@ -344,6 +396,13 @@ Loss weights:
         refinement.reset_loss_state()
         log.info(f"Applied manual group weights: {merged}")
 
+    if args.twin_law is not None:
+        refinement.set_twin(
+            args.twin_law,
+            twin_fraction=args.twin_fraction,
+            refine_fraction=args.refine_twin_fraction,
+        )
+
     log.info("Refinement initialized successfully.\n")
 
     # Run refinement
@@ -421,6 +480,10 @@ Loss weights:
             # archived run cannot be attributed to a scale target, and a change to the
             # default silently invalidates every cached score derived from these numbers.
             "scale_target": args.scale_target,
+            "twin_law": args.twin_law,
+            "twin_fraction_start": args.twin_fraction if args.twin_law else None,
+            "refine_twin_fraction": bool(args.refine_twin_fraction),
+            "twin_fraction": refinement.twin_fraction,
             **sigma_a_kwargs,
             "weights": manual_weights if manual_weights else None,
             "dmin": args.dmin,
@@ -451,6 +514,10 @@ Loss weights:
         r_free = torch.sum(
             torch.abs(fobs_free - rd.free.select(fcalc))
         ) / torch.sum(fobs_free)
+
+        if refinement.twin_fraction is not None:
+            # The twinned prediction is not a single |F_calc|; the target holds it.
+            r_work, r_free = (torch.as_tensor(r) for r in refinement.get_rfactor())
 
         history_data["final_statistics"] = {
             "R_work": float(r_work.item()),

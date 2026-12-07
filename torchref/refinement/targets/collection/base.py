@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Dict, List, NamedTuple
 
 import torch
 
+from torchref._logging import get_logger
 from torchref.base.metrics.rfactor import rfactor_work_free
 from torchref.base.targets.xray_likelihoods import (
     SIGMA_FLOOR_ABS,
@@ -30,6 +31,8 @@ from torchref.utils.stats import (
 )
 
 from ._util import _scale_fcalc
+
+log = get_logger(__name__)
 
 if TYPE_CHECKING:
     from torchref.io.datasets.collection import DatasetCollection
@@ -226,6 +229,73 @@ class CollectionXrayTarget(Target):
         )
         return amp**2 if self.observable == "intensity" else amp
 
+    def calibrate_base_weight(
+        self, reference, parameters, ratio: float = 1.0, floor: float = 1e-12
+    ) -> float:
+        """Set ``base_weight`` so this target pushes as hard as ``reference``.
+
+        Matched on the **gradient norm** with respect to the refined parameters, not on
+        the loss value. A large loss with a flat gradient moves nothing, so loss
+        magnitude is the wrong thing to equalise; what competes with the geometry and
+        similarity restraints is the size of the step this term asks for.
+
+        This is the per-cycle gradient-ratio weighting the collection targets' base
+        weights were a stopgap for, applied once at setup rather than every cycle --
+        enough to put an intensity target and an amplitude target on the same footing,
+        which is otherwise a several-orders-of-magnitude mismatch.
+
+        Parameters
+        ----------
+        reference : Target
+            The target to match, normally the difference target already driving the
+            refinement.
+        parameters : iterable of torch.nn.Parameter
+            The parameters actually being refined; only those with ``requires_grad``
+            are used.
+        ratio : float, optional
+            Desired ratio of this target's gradient norm to the reference's. Default
+            1.0 (equal footing); below 1 makes this target the junior partner.
+        floor : float, optional
+            Guard for a vanishing reference gradient.
+
+        Returns
+        -------
+        float
+            The ``base_weight`` that was set.
+        """
+        params = [p for p in parameters if p.requires_grad]
+        if not params:
+            raise ValueError("No refinable parameters given; cannot calibrate.")
+
+        def _grad_norm(target, scale_out=1.0):
+            grads = torch.autograd.grad(
+                target.forward(), params, retain_graph=False, allow_unused=True
+            )
+            total = sum(float((g.detach() ** 2).sum()) for g in grads if g is not None)
+            return (total**0.5) / scale_out
+
+        saved = self.base_weight
+        self.base_weight = 1.0
+        try:
+            own = _grad_norm(self)
+        finally:
+            self.base_weight = saved
+
+        ref = _grad_norm(reference)
+        if own <= floor:
+            log.info(
+                f"  {self.name} calibration: own gradient is ~0, leaving "
+                f"base_weight at {self.base_weight:.4g}"
+            )
+            return self.base_weight
+
+        self.base_weight = float(ratio * max(ref, floor) / own)
+        log.info(
+            f"  {self.name} weight calibration: |grad_ref|={ref:.4g}, "
+            f"|grad_self|={own:.4g}  ->  base_weight={self.base_weight:.4g}"
+        )
+        return self.base_weight
+
     def _sigma_floor(self, sigma: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         """Floor for ``sigma``, at :data:`SIGMA_FLOOR_FRAC` of its median over ``mask``.
 
@@ -314,6 +384,16 @@ class CollectionXrayTarget(Target):
             )
         return self._per_refl(self._loss_inputs(recalc=True))
 
+    def _rfactor_amp(self, data, model) -> torch.Tensor:
+        """``|F|`` to compare against ``F_obs`` in an R-factor.
+
+        Defaults to the scaled model amplitude, which is what the loss sees. A row that
+        modifies the prediction before it meets the data -- twinning, for instance --
+        overrides this so the R-factor is computed in the same space as the loss;
+        otherwise it reports a model the refinement never fitted.
+        """
+        return self._scaled_amp_full(data, model)
+
     def get_rfactor(self) -> Dict[str, object]:
         """Per-dataset R-work / R-free plus percentile summaries.
 
@@ -339,7 +419,7 @@ class CollectionXrayTarget(Target):
             for key in self._keys():
                 data = dc[key]
                 model = mc[key]
-                amp = self._scaled_amp_full(data, model)
+                amp = self._rfactor_amp(data, model)
                 rwork, rfree = rfactor_work_free(data, amp)
                 per_dataset[key] = (rwork, rfree)
                 rworks.append(rwork)

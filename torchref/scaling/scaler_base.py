@@ -21,6 +21,7 @@ from torchref.base.metrics import (
     rfactor_work_free,
 )
 from torchref.base.reciprocal import get_scattering_vectors
+from torchref.base.reciprocal.twinning import twin_mix
 from torchref.config import get_debug_checks, get_float_dtype, get_int_dtype
 from torchref.utils.debug_utils import DebugMixin
 from torchref.utils.device_mixin import DeviceMixin
@@ -363,6 +364,37 @@ class ScalerBase(DeviceMixin, DebugMixin, nn.Module):
                 )
         return factor.detach()
 
+    def set_twin(self, twin_index: torch.Tensor, twin_fraction: float) -> "ScalerBase":
+        """Fit the scale against the twin-mixed model in :meth:`refine_lbfgs`.
+
+        Parameters
+        ----------
+        twin_index : torch.Tensor
+            ``(n_reflections,)`` mate rows on this scaler's data, from
+            :func:`~torchref.base.reciprocal.twinning.build_twin_index`.
+        twin_fraction : float
+            ``a`` in ``[0, 0.5]``.
+
+        Returns
+        -------
+        ScalerBase
+            ``self``.
+
+        Notes
+        -----
+        Only the scale-fit objective is affected; ``forward`` still returns the scaled,
+        untwinned ``F_calc``, which the twin-aware targets mix themselves. Twinning
+        leaves shell-mean intensities unchanged, so the overall scale barely moves; the
+        anisotropy and bulk-solvent terms are what an untwinned fit would bias.
+        """
+        self._twin = (twin_index, float(twin_fraction))
+        return self
+
+    def clear_twin(self) -> "ScalerBase":
+        """Fit the scale against the untwinned model again."""
+        self._twin = None
+        return self
+
     def refine_lbfgs(
         self,
         fcalc: torch.Tensor,
@@ -442,6 +474,9 @@ class ScalerBase(DeviceMixin, DebugMixin, nn.Module):
             use_set="work",
             device=self.device,
         )
+        twin = getattr(self, "_twin", None)
+        if twin is not None:
+            scale_xray.set_twin(*twin)
 
         # One constant applied to EVERY term below, so the objective is an exact
         # rescaling: same minimiser, same gradient direction, same relative weight
@@ -523,9 +558,10 @@ class ScalerBase(DeviceMixin, DebugMixin, nn.Module):
                 )
                 # Same work/free partition as XrayTarget.get_rfactor, so any difference
                 # between the two reported R values is model state, not method.
-                rwork, rfree_val = rfactor_work_free(
-                    self._data, torch.abs(fcalc_scaled)
-                )
+                amp = torch.abs(fcalc_scaled)
+                if twin is not None:
+                    amp = torch.sqrt(twin_mix(amp**2, twin[0], twin[1]))
+                rwork, rfree_val = rfactor_work_free(self._data, amp)
 
                 metrics["steps"].append(step + 1)
                 metrics["xray_work"].append(xray_work.item())

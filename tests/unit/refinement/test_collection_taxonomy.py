@@ -17,6 +17,7 @@ def test_each_row_has_its_own_class():
         CollectionDifferenceSigmaDTarget,
         CollectionDifferenceTarget,
         CollectionMLTarget,
+        CollectionTwinnedDifferenceIntensityTarget,
     )
 
     expected = {
@@ -25,6 +26,7 @@ def test_each_row_has_its_own_class():
         "difference_sd": CollectionDifferenceSigmaDTarget,
         "two_moment": CollectionTwoMomentIntensityTarget,
         "ml": CollectionMLTarget,
+        "difference_twin_i": CollectionTwinnedDifferenceIntensityTarget,
     }
     assert set(expected) == set(
         COLLECTION_XRAY_TARGETS.names
@@ -57,7 +59,11 @@ def test_the_observable_is_declared_not_passed():
             "observable" not in inspect.signature(spec.target_cls.__init__).parameters
         )
 
-    assert set(by_obs["intensity"]) == {"difference_i", "two_moment"}
+    assert set(by_obs["intensity"]) == {
+        "difference_i",
+        "two_moment",
+        "difference_twin_i",
+    }
     assert set(by_obs["amplitude"]) == {"difference", "difference_sd", "ml"}
 
     with pytest.raises(ValueError, match="observable"):

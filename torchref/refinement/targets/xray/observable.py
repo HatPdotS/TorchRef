@@ -110,6 +110,8 @@ class NLLIntensityXrayTarget(IntensityObservableMixin, XrayTarget):
     than by test.
     """
 
+    supports_twinning = True
+
     def forward(self, fcalc: torch.Tensor = None) -> torch.Tensor:
         """Summed Gaussian NLL of the observed intensities on this target's set."""
         return _masked_sum(self._per_refl(self._loss_inputs(fcalc=fcalc)))
