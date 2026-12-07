@@ -46,7 +46,8 @@ and a ``refinement_history.json`` log.
   variance; ~4× the cost), ``nll_beta`` (the Gaussian large-signal limit of
   ``ml`` — diagnostic), ``nll`` (Gaussian weighted by σ_obs only, no model-error
   term), ``nll_i`` (as ``nll`` but on the observed *intensities*, skipping the
-  French–Wilson conversion), ``ls`` (unit-weight least squares) or ``ls_wunit_k1``
+  French–Wilson conversion), ``ml_i`` (as ``ml_full`` but on the observed
+  *intensities*: the intensity ML target), ``ls`` (unit-weight least squares) or ``ls_wunit_k1``
   (Phenix-style, own global scale). ``--help`` lists them from the taxonomy table
   itself, which is authoritative.
 * ``--sigma-a-max`` upper bound on the per-shell Luzzati σ_A (default 0.99)

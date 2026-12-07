@@ -9,6 +9,7 @@ Unreleased
 - Fixed ``Model.rotate`` and the molecular-replacement pipeline's oriented search model leaving anisotropic ADPs unrotated: ``U`` now turns with the coordinates, ``U' = R U R^T``
 - Fixed float32 accuracy loss in the fast rotation function's spherical Bessel table near the zeros of ``j_0``: it normalises on ``j_0`` or ``j_1``, whichever is larger
 - Fixed ``fast_translation_function`` failing when the candidate's ``h_R`` is not on the default device
+- Added the intensity maximum-likelihood target ``--xray-mode ml_i``: the Rice model error of ``ml_full`` with the measurement error a Gaussian on the observed intensity, so negative intensities are fitted as measured and no French-Wilson amplitude enters the likelihood
 - Faster VDW pair-list builds for models with many alternates or with atoms spread over the cell: the search skips symmetry images out of reach of the model and pairs between different altlocs
 
 

@@ -12,7 +12,7 @@ Re-exported here: ``bond``/``angle``/``chiral``/``planarity``/``torsion``/
 Everything else is imported from its module: the anisotropic-ADP family
 (``adp.adp_*_aniso_math``, the U6 helpers) and the SIGD prior ``adp.adp_sigd_math``,
 the model-error likelihoods and variance builders of ``xray_likelihoods``,
-``xray_ml_full`` and ``dataset_scaling``. The likelihoods' ``beta`` comes from
+``xray_ml_full``, ``xray_ml_intensity`` and ``dataset_scaling``. The likelihoods' ``beta`` comes from
 :mod:`torchref.refinement.model_error_estimation`, not from here.
 """
 

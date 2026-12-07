@@ -5,7 +5,7 @@
 ``torchref.refine`` takes its ``--xray-mode`` choices from it. Frozen dataclass rows
 plus a table that checks its own invariants at import, following
 :mod:`torchref.utils.backends`. Each row's ``observable`` names the column it fits,
-``F_obs`` or (``nll_i``) ``I_obs``; see
+``F_obs`` or (``nll_i``, ``ml_i``) ``I_obs``; see
 :mod:`torchref.refinement.targets.xray.observable`.
 
 The amplitude likelihoods, as (distribution) x (mean) x (variance):
@@ -19,6 +19,9 @@ mode            distribution              mean          variance
 ``ml_noalpha``  Rice / folded normal      ``|F_c|``     ``eps*beta``
 ``ml_full``     Rice (x) Gaussian, marg.  ``a*|F_c|``   ``eps*beta_model`` + sigma_obs
 ==============  ========================  ============  ================================
+
+``ml_i`` is ``ml_full`` with the observation error a Gaussian on ``I_obs`` instead of
+on ``|F_obs|``, and ``nll_i`` is ``nll`` on ``I_obs`` against ``|F_c|**2``.
 
 ``mean`` is where the likelihood centres: the estimator behind ``beta`` fits ``alpha``
 for every row that has one, as :mod:`torchref.refinement.model_error_estimation.sigma_a`
@@ -40,6 +43,7 @@ from .base import XrayTarget
 from .least_squares import LeastSquaresXrayTarget, UnitWeightK1XrayTarget
 from .ml import MLXrayTarget
 from .ml_full import MLFullXrayTarget
+from .ml_intensity import MLIntensityXrayTarget
 from .ml_noalpha import MLNoAlphaXrayTarget
 from .nll import NLLXrayTarget
 from .nll_beta import NLLBetaXrayTarget
@@ -168,6 +172,14 @@ XRAY_TARGETS = XrayTargetTable(
             target_cls=MLFullXrayTarget,
             doc="Full-form MLF: marginalises the unknown error-free amplitude, so the "
             "observation error enters as an amplitude-only Gaussian. ~4x the cost.",
+        ),
+        XrayTargetSpec(
+            name="ml_i",
+            target_cls=MLIntensityXrayTarget,
+            observable="intensity",
+            doc="Intensity ML (MLI): as 'ml_full' with the observation error a Gaussian "
+            "on the measured INTENSITY, so negative intensities are fitted as measured "
+            "and French-Wilson is skipped. Costs more than 'ml_full'.",
         ),
         XrayTargetSpec(
             name="nll_beta",

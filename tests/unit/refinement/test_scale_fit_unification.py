@@ -83,9 +83,9 @@ def test_scale_target_does_not_centre_on_alpha(name):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("name", ["ml", "ml_full"])
+@pytest.mark.parametrize("name", ["ml", "ml_full", "ml_i"])
 def test_alpha_centred_rows_are_not_selectable_as_scale_targets(name):
-    """``ml`` and ``ml_full`` are the two alpha-centred rows and must be rejected.
+    """``ml``, ``ml_full`` and ``ml_i`` are the alpha-centred rows and must be rejected.
 
     Pinned by name as well as by the property above: this is the specific pair that shipped
     a +0.09 R-work drift, and a future row is caught by
