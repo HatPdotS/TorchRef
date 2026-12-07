@@ -228,7 +228,6 @@ class RealSpaceTarget(DataTarget):
         """
         from torchref.scaling.solvent import SolventModel
 
-
         with torch.no_grad(), quiet():
             solvent = SolventModel(
                 model=self._model,

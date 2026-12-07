@@ -502,3 +502,25 @@ class TestRealSpaceTargetsIntegration:
 
         # Verify target was registered
         assert "realspace/correlation" in state.targets
+
+    @pytest.mark.integration
+    def test_molecular_mask_follows_the_atom_set(self, model_data_pair):
+        """After the waters are removed from the model in place, a solvent-masked
+        target scores the region a target made over the edited model does: its
+        molecular mask is rebuilt for the atoms that are left."""
+        from torchref.experimental.targets import RealSpaceCorrelationTarget
+
+        model, data, scaler = model_data_pair
+
+        def target():
+            return RealSpaceCorrelationTarget(
+                data=data, model=model, scaler=scaler, mask_solvent=True
+            )
+
+        with torch.no_grad():
+            kept = target()
+            kept.forward()
+            model.remove_atoms("resname HOH")
+            assert kept.forward().item() == pytest.approx(
+                target().forward().item(), rel=1e-6
+            )

@@ -95,16 +95,42 @@ def test_remove_atoms_takes_a_selection_or_a_mask(model):
 
 
 def test_structure_factors_follow_the_atom_set(model, sample_structure_pair):
-    """F_calc after removing the waters in place equals that of a model selected
-    without them, so no per-atom cache survives the edit."""
+    """F_calc after removing the waters and the leucines in place equals that of a
+    model selected without them: with rows gone from the middle of the model, no
+    per-atom table of the old atom set can go unnoticed."""
     from torchref.io import ReflectionData
 
     data = ReflectionData().load_mtz(str(sample_structure_pair["reflections"]))
+    gone = "resname HOH or resname LEU"
     with torch.no_grad():
         data.structure_factors(model)
-        expected = data.structure_factors(model.select("not resname HOH"), cached=False)
-        model.remove_atoms("resname HOH")
+        expected = data.structure_factors(model.select(f"not ({gone})"), cached=False)
+        model.remove_atoms(gone)
         torch.testing.assert_close(data.structure_factors(model), expected)
+
+
+def test_an_atom_joining_a_residue_keeps_every_value_with_its_atom(model):
+    """An atom added to a residue in the middle of the model lands inside it, and
+    every other atom keeps its coordinates and B: the rows after the insertion shift
+    by one, their values with them."""
+    n = model.n_atoms
+    xyz, b = model.xyz().detach().clone(), model.adp().detach().clone()
+    extra = {
+        "name": ["OX9"],
+        "element": ["O"],
+        "chain": ["A"],
+        "resseq": [19],
+        "resname": ["ARG"],
+    }
+    model.add_atoms(extra, torch.tensor([[1.0, 2.0, 3.0]]), b=25.0)
+
+    names = model.ctx.topology.columns()["name"]
+    (row,) = np.flatnonzero(names == "OX9")
+    assert 0 < row < n
+    others = torch.arange(n + 1) != row
+    torch.testing.assert_close(model.xyz().detach()[others], xyz)
+    torch.testing.assert_close(model.adp().detach()[others], b)
+    assert model.xyz().detach()[row].tolist() == pytest.approx([1.0, 2.0, 3.0])
 
 
 def test_added_atoms_get_the_contexts_hydrogen_policy(sample_structure_pair):
@@ -143,31 +169,28 @@ def test_atom_edits_refuse_collapsed_parametrizations(model):
     assert model.remove_atoms("resname HOH") is model
 
 
-def test_an_equal_count_swap_is_seen_by_state_keyed_on_the_topology(model):
-    """Removing atoms and adding as many leaves the atom count but not the topology
-    object, so a neighbour list built before the swap is rebuilt after it."""
+def test_a_neighbour_list_follows_an_equal_count_swap(model):
+    """Removing three atoms and adding three leaves the atom count as it was and
+    moves rows, so a list of neighbour rows built before the swap is wrong after
+    it: the ADP locality loss is that of a target made over the edited model."""
     from torchref.refinement.targets.adp.locality import ADPLocalityTarget
 
     target = ADPLocalityTarget(model)
     target()
-    before = model.ctx.topology
     n = model.n_atoms
-    waters = model.ctx.topology.select("resname HOH").nonzero().flatten()[:3]
+    waters = model.ctx.topology.select("resname HOH").nonzero().flatten()[:3].cpu()
     identity = {
-        key: np.asarray(value)[waters.cpu().numpy()]
+        key: np.asarray(value)[waters.numpy()]
         for key, value in model.ctx.topology.columns().items()
     }
-    xyz, b = model.xyz().detach()[waters] + 5.0, model.adp().detach()[waters]
+    xyz, b = model.xyz().detach()[waters] + 5.0, model.adp().detach()[waters] * 3.0
     mask = torch.zeros(n, dtype=torch.bool)
-    mask[waters.cpu()] = True
+    mask[waters] = True
     model.remove_atoms(mask)
     model.add_atoms(identity, xyz, b)
-    assert model.n_atoms == n and model.ctx.topology is not before
+    assert model.n_atoms == n
 
-    stale = target._neighbor_indices
-    target()
-    assert target._neighbor_key.matches(model.ctx.topology)
-    assert target._neighbor_indices is not stale
+    torch.testing.assert_close(target(), ADPLocalityTarget(model)())
 
 
 def test_per_atom_buffers_follow_the_atom_set(model):
@@ -190,22 +213,22 @@ def test_per_atom_buffers_follow_the_atom_set(model):
 
 
 def test_bond_pair_lists_follow_the_restraints(model):
-    """The SIMU pair list is kept while the model's restraints are the object it was
-    built from, and rebuilt over the new restraints once the atom set changed."""
+    """After a residue is removed from the middle of the model, the SIMU and
+    coordinate-similarity losses are those of targets made over the edited model:
+    the pair list and the atom map they keep are rebuilt, not reused with rows that
+    now name other atoms."""
     from torchref.refinement.targets.adp.similarity import ADPSimilarityTarget
+    from torchref.refinement.targets.similarity import CoordinateSimilarityTarget
 
-    target = ADPSimilarityTarget(model)
-    pairs = target._get_pair_indices()
-    assert target._get_pair_indices() is pairs
+    light = model.copy()
+    light.shake_coords(0.2)
+    simu = ADPSimilarityTarget(model)
+    similarity = CoordinateSimilarityTarget(model, light)
+    simu(), similarity()
 
-    waters = model.ctx.topology.select("resname HOH")
-    first = int(waters.nonzero()[0])
-    model.remove_atoms("chain A and resseq 10")
-    rebuilt = target._get_pair_indices()
-    assert rebuilt is not pairs
-    assert int(rebuilt.max()) < model.n_atoms and len(rebuilt) < len(pairs)
-    assert first > int(model.ctx.topology.select("resname HOH").nonzero()[0])
-    assert torch.isfinite(target())
+    model.remove_atoms("chain A and resseq 19")
+    torch.testing.assert_close(simu(), ADPSimilarityTarget(model)())
+    torch.testing.assert_close(similarity(), CoordinateSimilarityTarget(model, light)())
 
 
 def test_the_solvent_mask_follows_the_atom_set(model, sample_structure_pair):

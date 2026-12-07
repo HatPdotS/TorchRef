@@ -33,8 +33,9 @@ def solvated(stripped):
 @pytest.mark.integration
 def test_solvate_adds_waters_in_place(stripped, solvated):
     """The new atoms are single-oxygen HOH in a chain of their own, appended after the
-    original atoms, which keep their positions; the model it was copied from is
-    unchanged, and the solvated one computes structure factors for all its atoms."""
+    original atoms, which keep their positions, at full occupancy and the mean B of
+    the atoms already there; the model it was copied from is unchanged, and the
+    solvated one computes structure factors for all its atoms."""
     protein, _, data, _ = stripped
     n = protein.n_atoms
     assert solvated.n_atoms > n
@@ -44,6 +45,11 @@ def test_solvate_adds_waters_in_place(stripped, solvated):
     assert len(set(identity["chain"][n:])) == 1
     assert identity["chain"][n] not in set(identity["chain"][:n])
     torch.testing.assert_close(solvated.xyz()[:n].detach(), protein.xyz().detach())
+    mean_b = protein.adp().detach().mean()
+    torch.testing.assert_close(
+        solvated.adp().detach()[n:], mean_b.expand(solvated.n_atoms - n)
+    )
+    assert (solvated.occupancy().detach()[n:] > 0.999).all()
     assert len(protein.xyz()) == n
     with torch.no_grad():
         with_waters = data.structure_factors(solvated, cached=False)
@@ -78,6 +84,27 @@ def test_higher_cutoff_picks_fewer_waters(stripped):
     assert counts == sorted(counts, reverse=True)
     assert (strict.height >= 4.0).all()
     assert protein.n_atoms == n
+
+
+@pytest.mark.integration
+def test_the_free_reflections_do_not_reach_the_picks(stripped, sample_structure_pair):
+    """With the scaler and the model-error estimate held fixed, changing the free
+    amplitudes changes no pick: the maps the waters are picked from are computed
+    from the work reflections only, so R_free stays a test of the picked waters."""
+    from torchref.refinement.targets.xray import create_xray_target
+
+    protein, _, data, scaler = stripped
+    target = create_xray_target(data=data, model=protein, scaler=scaler, mode="ml")
+    with torch.no_grad():
+        estimate = target.sigma_a_estimate()
+    picks = protein.pick_waters(data, scaler=scaler, sigma_a=estimate)
+
+    altered = ReflectionData().load_mtz(str(sample_structure_pair["reflections"]))
+    with torch.no_grad():
+        altered.F[altered.free.mask] *= 1.5
+    again = protein.pick_waters(altered, scaler=scaler, sigma_a=estimate)
+    assert len(picks.xyz) > 50
+    torch.testing.assert_close(again.xyz, picks.xyz)
 
 
 @pytest.mark.integration

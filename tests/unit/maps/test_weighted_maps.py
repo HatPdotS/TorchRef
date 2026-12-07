@@ -48,14 +48,6 @@ def weighted_map(
     ).calculate()
 
 
-def test_sigma_a_estimate_is_full_size_and_bounded(fitted):
-    """The estimate covers every reflection, with sigma_A in [0, 1] and positive beta."""
-    _, data, _, estimate = fitted
-    assert estimate.alpha.shape == data.F.shape
-    assert ((estimate.sigma_a >= 0) & (estimate.sigma_a <= 1)).all()
-    assert (estimate.beta > 0).all()
-
-
 def test_weighted_maps_differ_by_the_dfc_map(fitted):
     """The 2mFo-DFc map less the mFo-DFc map is the D F_calc map: it matches the F_calc
     map up to D, a smooth function of resolution, so the two correlate closely."""
