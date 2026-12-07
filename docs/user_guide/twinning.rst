@@ -50,7 +50,7 @@ Time-resolved difference refinement takes the same flags with
 .. code-block:: bash
 
    torchref.difference-refine ... --difference-target difference_twin_i \
-       --twin-law h,-k,-h-l --twin-fraction 0.35
+       --twin-law k,h,-l --twin-fraction 0.2 --refine-twin-fraction
 
 How the twin fraction is estimated
 ----------------------------------
@@ -60,7 +60,7 @@ target. Fitting ``a`` through the target is biased toward 0.5 whenever the model
 imperfect: ``I_calc(h)`` and ``I_calc(Th)`` carry independent errors, the mixture
 averages them, and a larger ``a`` shrinks the predicted contrast to what an inaccurate
 model should predict. Against a light-minus-dark *difference*, the least accurate part
-of any model, the bias is large (0.35 refined to about 0.41 on simulated data).
+of any model, it is large.
 
 Instead,
 :func:`~torchref.refinement.model_error_estimation.twin_fraction.estimate_twin_fraction`
