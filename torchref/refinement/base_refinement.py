@@ -687,8 +687,8 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
         Parameters
         ----------
         mode : str
-            X-ray target mode: 'ml' (default), 'ml_noalpha', 'ml_full', 'nll_beta',
-            'nll', 'ls', 'ls_wunit_k1'. See
+            X-ray target mode: 'ml' (default), 'ml_noalpha', 'ml_full', 'ml_i',
+            'nll_beta', 'nll', 'nll_i', 'ls', 'ls_wunit_k1'. See
             :mod:`torchref.refinement.targets.xray._specs` for the taxonomy.
         """
         self._build_xray_targets(mode)
