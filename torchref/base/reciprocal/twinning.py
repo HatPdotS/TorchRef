@@ -21,7 +21,7 @@ Estimating ``a`` is not done here; see
 """
 
 import re
-from typing import NamedTuple, Tuple, Union
+from typing import NamedTuple, Union
 
 import torch
 
@@ -30,8 +30,8 @@ from torchref.config import get_float_dtype, get_int_dtype
 __all__ = [
     "TwinIndex",
     "build_twin_index",
+    "close_free_set",
     "parse_twin_law",
-    "twin_free_leakage",
     "twin_mix",
 ]
 
@@ -223,14 +223,15 @@ def twin_mix(
     return intensity + a * (intensity[..., twin_index] - intensity)
 
 
-def twin_free_leakage(
+def close_free_set(
     free: torch.Tensor, twin_index: torch.Tensor, found: torch.Tensor
-) -> Tuple[float, int]:
-    """Fraction of free reflections whose twin mate is in the working set.
+) -> torch.Tensor:
+    """Close a free set under the twin law: free if the reflection or its mate is free.
 
-    Under a twinned model a free reflection is predicted from its mate's intensity
-    too, so a mate in the working set leaks it into the fit and R-free becomes
-    optimistic. Twin-aware free flags put both mates in the same set and score 0.
+    Under a twinned model a free reflection is predicted from its mate's intensity too,
+    so a mate in the working set leaks it into the fit and R-free becomes optimistic.
+    A free set drawn without regard to twinning splits most pairs, and closing it
+    roughly doubles it.
 
     Parameters
     ----------
@@ -241,18 +242,8 @@ def twin_free_leakage(
 
     Returns
     -------
-    fraction : float
-        Leaking free reflections over free reflections with a measured, distinct mate
-        (self-mapped ones cannot leak); 0.0 if there are none.
-    n_free : int
-        Free reflections with a measured, distinct mate.
+    torch.Tensor
+        ``(N,)`` bool, a superset of ``free`` that holds both members of every pair.
     """
     free = free.to(torch.bool)
-    own = torch.arange(len(free), device=free.device)
-    distinct = found & (twin_index.to(own.dtype) != own)
-    considered = free & distinct
-    n = int(considered.sum())
-    if n == 0:
-        return 0.0, 0
-    leaking = considered & ~free[twin_index]
-    return float(leaking.sum()) / n, n
+    return free | (found & free[twin_index])

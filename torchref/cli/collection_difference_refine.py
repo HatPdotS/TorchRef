@@ -44,6 +44,7 @@ from torchref.cli._common import (
     add_outdir_arg,
     add_output_format_args,
     add_resolution_args,
+    add_twin_args,
     add_weights_arg,
     apply_metadata_args,
     build_dual_column_names,
@@ -56,6 +57,8 @@ from torchref.cli._common import (
     parse_device_str,
     parse_weights,
     register_timing,
+    twin_args_error,
+    twin_law_argv,
     validate_cif_files,
     validate_files,
 )
@@ -136,8 +139,19 @@ def setup_dataset_collection(sf_dark, sf_light, d_min, device, column_names_dark
     return dc
 
 
-def setup_scaler(dataset_collection, model_collection, device):
-    """Create a CollectionScaler with per-component solvent models."""
+def setup_scaler(
+    dataset_collection, model_collection, device, twin_law=None, twin_fraction=0.0,
+    close_free_set=True,
+):
+    """Create a CollectionScaler with per-component solvent models.
+
+    With ``twin_law`` the scaler is a
+    :class:`~torchref.scaling.twin.CollectionTwinScaler`, set before the first fit so the
+    scale is fitted to the twinned prediction. Every dataset then masks the reflections
+    whose mate is unmeasured (``masks["twin_mate"]``) and, with ``close_free_set``, moves
+    each work reflection whose mate is free into the free set. One index serves every
+    dataset: the collection canonicalises one shared reflection list.
+    """
     from torchref.scaling import CollectionScaler
 
     scaler = CollectionScaler(
@@ -145,10 +159,74 @@ def setup_scaler(dataset_collection, model_collection, device):
         model_collection=model_collection,
         device=device,
     )
+    if twin_law is not None:
+        import torch
+
+        from torchref.base.reciprocal.twinning import close_free_set as close
+        from torchref.scaling.twin import CollectionTwinScaler
+
+        index = CollectionTwinScaler.convert(scaler).set_twin(twin_law, twin_fraction)
+        for key in dataset_collection.keys():
+            data = dataset_collection[key]
+            data.masks["twin_mate"] = index.found
+            flags = data.rfree_flags
+            if close_free_set and flags is not None:
+                free = flags == 0
+                moved = close(free, index.index, index.found) & ~free & (flags == 1)
+                data.rfree_flags = torch.where(moved, torch.zeros_like(flags), flags)
+                log.info(f"  {key}: {int(moved.sum())} work reflections moved to the free set")
+        log.info(
+            f"Twin law {twin_law}: mate measured for {int(index.found.sum())}/"
+            f"{len(index.found)} reflections, {int(index.self_mapped.sum())} self-mapped"
+        )
     scaler.initialize()
     scaler.screen_solvent_params_joint()
     scaler.refine_lbfgs_joint()
     return scaler
+
+
+def estimate_twin_fraction(dataset_collection, model_collection, scaler):
+    """Estimate the twin fraction from every dataset's work-set intensities and set it.
+
+    Pools the dark and light intensities against their own **untwinned** model
+    intensities, with a free scale and offset per dataset and resolution shell; see
+    :func:`~torchref.refinement.model_error_estimation.twin_fraction.estimate_twin_fraction`.
+    The difference target is never used: its gradient in the fraction is biased toward
+    0.5 by the light model's error. Amplitude-only data are squared.
+    """
+    import torch
+
+    from torchref.refinement.model_error_estimation.twin_fraction import (
+        estimate_twin_fraction as estimate,
+    )
+    from torchref.refinement.targets.collection._util import common_geom
+
+    dc, mc = dataset_collection, model_collection
+    keys = list(dc.keys())
+    with torch.no_grad():
+        I_calc = torch.stack([
+            scaler.untwinned_mixed(dc[k].structure_factors(mc[k], recalc=True),
+                                   mc[k].fractions).abs() ** 2
+            for k in keys
+        ])
+        has_I = all(dc[k].I is not None for k in keys)
+        I_obs = dc.stack_I_obs(keys) if has_I else dc.stack_F_obs(keys) ** 2
+        I_obs = I_obs.to(I_calc.dtype)
+        mask = dc.stack_masks(keys, use_set="work") & scaler.twin_found
+        mask &= torch.isfinite(I_obs)
+        est = estimate(I_obs, I_calc, scaler.twin_index, mask, common_geom(dc[keys[0]])[1])
+    scaler.set_twin_fraction(est.twin_fraction)
+    log.info(
+        f"  Twin fraction (pooled work-set intensities): {est.twin_fraction:.4f} "
+        f"+- {est.stderr:.4f}"
+    )
+    if est.alternative_setting:
+        log.warning(
+            "Twin fraction: the data fit the twin law's other indexing setting far "
+            "better. Reindex the reflections with the twin law; the fraction is "
+            "meaningless here."
+        )
+    return est
 
 
 def setup_dark_scaler(model_dark, data_dark, device):
@@ -168,7 +246,7 @@ def setup_dark_scaler(model_dark, data_dark, device):
     return scaler
 
 
-def compute_rfactors(model, data, scaler, twin_index=None, twin_fraction=0.0):
+def compute_rfactors(model, data, scaler):
     """Compute R-work/R-free with the scaler's own solvent model applied.
 
     Routes through ``rfactor_work_free`` — the shared source of truth used by the
@@ -176,16 +254,6 @@ def compute_rfactors(model, data, scaler, twin_index=None, twin_fraction=0.0):
     excluded from both work and free, matching every other reported R-factor.
 
     Takes either scaler kind; see the branch below.
-
-    Parameters
-    ----------
-    twin_index : torch.Tensor, optional
-        Twin-mate row per reflection. Given it, the predicted amplitude is mixed by the
-        twin law before the comparison, matching what a twin-aware target fitted. The
-        untwinned amplitude against twinned observations reports a model that was never
-        refined and is wrong by percentage points.
-    twin_fraction : float, optional
-        Minor-domain fraction used with ``twin_index``. Default 0.0 (no mixing).
     """
     import torch
 
@@ -200,61 +268,7 @@ def compute_rfactors(model, data, scaler, twin_index=None, twin_fraction=0.0):
             fcalc_scaled = scaler.forward_mixed(fcalc, model.fractions)
         else:
             fcalc_scaled = scaler(fcalc)
-        amp = torch.abs(fcalc_scaled)
-        if twin_index is not None and twin_fraction:
-            a = float(twin_fraction)
-            amp = torch.sqrt(
-                ((1.0 - a) * amp**2 + a * amp[twin_index] ** 2).clamp(min=0.0)
-            )
-        return rfactor_work_free(data, amp)
-
-
-def _update_twin_fraction(twin_target, rf_twin):
-    """Re-estimate the twin fraction from absolute intensities; update R-factor kwargs.
-
-    The estimate pools the dark and light intensities against their untwinned model
-    intensities (:meth:`CollectionTwinnedDifferenceIntensityTarget.estimate_twin_fraction`).
-    The difference target's own gradient is not used: against a difference signal the
-    fraction absorbs the light model's error and is biased toward 0.5.
-    """
-    est = twin_target.estimate_twin_fraction(apply=True)
-    rf_twin["twin_fraction"] = est.twin_fraction
-    log.info(
-        f"  Twin fraction (absolute intensities, work set): {est.twin_fraction:.4f} "
-        f"+- {est.stderr:.4f}"
-    )
-    if est.alternative_setting:
-        log.warning(
-            "Twin fraction: the data fit the twin law's other indexing setting far "
-            "better (fraction near 1). Reindex the reflections with the twin law and "
-            "refine again; the fraction reported here is meaningless."
-        )
-    return est
-
-
-def warn_twin_free_leakage(dataset_collection, twin_index, twin_found):
-    """Warn when free reflections have their twin mate in the working set.
-
-    Under a twinned model a free reflection's prediction depends on its mate's
-    intensity, so a mate in the working set leaks the free reflection into the fit and
-    makes R-free optimistic. Assign free flags to twin pairs together.
-    """
-    import torch
-
-    from torchref.base.reciprocal.twinning import twin_free_leakage
-
-    for key in dataset_collection.keys():
-        flags = dataset_collection[key].rfree_flags
-        if flags is None:
-            continue
-        free = ~flags.to(torch.bool)
-        frac, n_free = twin_free_leakage(free, twin_index, twin_found)
-        if frac > 0.01:
-            log.warning(
-                f"  {key}: {100 * frac:.1f} % of {n_free} free reflections have their twin "
-                "mate in the working set; R-free is optimistic under twinning. Use "
-                "twin-aware free flags (mates in the same set)."
-            )
+        return rfactor_work_free(data, torch.abs(fcalc_scaled))
 
 
 def setup_loss_state(
@@ -267,12 +281,12 @@ def setup_loss_state(
     two_moment=False,
     difference_target="difference",
     difference_config=None,
-    twin_law=None,
-    twin_fraction=0.0,
-    twin_index=None,
-    twin_found=None,
 ):
     """Build LossState with collection-aware targets.
+
+    With a :class:`~torchref.scaling.twin.CollectionTwinScaler` only the rows that
+    support twinning are registered (``difference``, ``difference_i``), and the absolute
+    channel is ``ml_twin``.
 
     Geometry and ADP restraints are applied only to the light base model
     (the dark model is a frozen reference).
@@ -283,30 +297,22 @@ def setup_loss_state(
         Also register the two-moment intensity target, which fits merged intensities
         under ``|F(alpha)|^2 + sigma_alpha^2 |dF|^2``. Requires I/SIGI on every
         dataset. Default False.
-    difference_target : {"difference", "difference_sd", "difference_twin_i"}, optional
-        Which difference row the weight schedule drives. ``difference`` and
-        ``difference_sd`` are always registered; ``difference_twin_i`` only when
-        ``twin_law`` is given. The rows not driven keep their weight in
-        ``target_weights`` (zero by default).
-    twin_law : str, optional
-        Twin law as ``'h,-k,-h-l'``. Registers the twin-aware intensity difference row,
-        whose model intensities are mixed by the law before comparison, so twinned data
-        are fitted without detwinning them. Requires I/SIGI on every dataset.
-    twin_fraction : float, optional
-        Twin fraction in ``[0, 0.5]``. Default 0.0, which makes the twinned row
-        numerically identical to ``difference_i``.
-    twin_index, twin_found : torch.Tensor, optional
-        Prebuilt :func:`~torchref.base.reciprocal.twinning.build_twin_index` result on
-        the collection's hkl; built here from ``twin_law`` when omitted.
+    difference_target : {"difference", "difference_i", "difference_sd"}, optional
+        Which difference row the weight schedule drives. ``difference`` and (untwinned)
+        ``difference_sd`` are always registered, ``difference_i`` when selected, with its
+        weight calibrated to the amplitude row's gradient norm; the others keep the
+        weight in ``target_weights`` (zero by default).
     difference_config : DifferencePowerConfig, optional
         Its ``gamma`` fixes the dark-amplitude exponent of the ``difference_sd`` fit.
     """
     from torchref.refinement import LossState
     from torchref.refinement.targets import TotalADPTarget, TotalGeometryTarget
     from torchref.refinement.targets.collection import (
+        CollectionDifferenceIntensityTarget,
         CollectionDifferenceSigmaDTarget,
         CollectionDifferenceTarget,
         CollectionMLTarget,
+        CollectionMLTwinTarget,
     )
     from torchref.refinement.targets.similarity import CoordinateSimilarityTarget
 
@@ -318,45 +324,27 @@ def setup_loss_state(
     diff_target = CollectionDifferenceTarget(
         dataset_collection, model_collection, scaler=scaler,
     )
-    diff_sd_target = CollectionDifferenceSigmaDTarget(
-        dataset_collection,
-        model_collection,
-        scaler=scaler,
-        difference_config=difference_config,
-    )
-    rows = {"difference": diff_target, "difference_sd": diff_sd_target}
-
-    twin_target = None
-    if twin_law is not None:
-        from torchref.base.reciprocal.twinning import build_twin_index, parse_twin_law
-        from torchref.refinement.targets.collection import (
-            CollectionTwinnedDifferenceIntensityTarget,
-        )
-
-        if twin_index is None:
-            # Built once per run: DatasetCollection canonicalises one shared ASU list
-            # for every member, so the same permutation serves dark and every timepoint.
-            twin_index, twin_found, _ = build_twin_index(
-                dataset_collection.hkl,
-                parse_twin_law(twin_law),
-                dataset_collection.spacegroup,
-            )
-        twin_target = CollectionTwinnedDifferenceIntensityTarget(
+    twinned = hasattr(scaler, "untwinned_mixed")
+    rows = {"difference": diff_target}
+    if not twinned:
+        rows["difference_sd"] = CollectionDifferenceSigmaDTarget(
             dataset_collection,
             model_collection,
             scaler=scaler,
-            twin_index=twin_index,
-            twin_found=twin_found,
-            twin_fraction=twin_fraction,
+            difference_config=difference_config,
         )
-        rows["difference_twin_i"] = twin_target
-    elif difference_target == "difference_twin_i":
-        raise ValueError("--difference-target difference_twin_i needs --twin-law")
-
+    if difference_target == "difference_i":
+        rows["difference_i"] = CollectionDifferenceIntensityTarget(
+            dataset_collection, model_collection, scaler=scaler,
+        )
+        # The schedule's weights were set against the amplitude row; an intensity
+        # row's gradient is orders of magnitude larger.
+        rows["difference_i"].calibrate_base_weight(
+            diff_target, list(model_light.parameters())
+        )
     selected_diff = rows[difference_target]
-    ml_target = CollectionMLTarget(
-        dataset_collection, model_collection, scaler=scaler,
-    )
+    ml_cls = CollectionMLTwinTarget if twinned else CollectionMLTarget
+    ml_target = ml_cls(dataset_collection, model_collection, scaler=scaler)
     geom_target = TotalGeometryTarget(model_light)
     adp_target = TotalADPTarget(model_light)
 
@@ -364,16 +352,8 @@ def setup_loss_state(
         model_dark=model_dark, model_light=model_light, alpha=similarity_alpha,
     )
 
-    state.register_target("xray/difference", diff_target)
-    state.register_target("xray/difference_sd", diff_sd_target)
-    if twin_target is not None:
-        # Match the intensity row's gradient norm to the amplitude difference row, as
-        # the two-moment row does: the two differ by orders of magnitude in gradient,
-        # and --weight-schedule was calibrated against the amplitude row.
-        twin_target.calibrate_base_weight(
-            diff_target, list(model_light.parameters())
-        )
-        state.register_target("xray/difference_twin_i", twin_target)
+    for name, row in rows.items():
+        state.register_target(f"xray/{name}", row)
     state.register_target("xray/ml", ml_target)
     state.register_target("geometry", geom_target)
     state.register_target("adp", adp_target)
@@ -1205,6 +1185,7 @@ Examples:
     )
 
     add_dual_model_args(parser)
+    add_twin_args(parser)
 
     output = parser.add_argument_group("Output")
     add_outdir_arg(output, help="Output directory for refined structures and maps")
@@ -1216,11 +1197,12 @@ Examples:
     refine = parser.add_argument_group("Refinement")
     refine.add_argument(
         "--difference-target",
-        choices=("difference", "difference_sd", "difference_twin_i"),
+        choices=("difference", "difference_i", "difference_sd"),
         default="difference",
         help="Difference row the weight schedule drives: 'difference' is the Gaussian "
-        "under the measurement variance, 'difference_sd' centres on "
-        "alpha*dF_calc with the model's unexplained power added to the variance "
+        "under the measurement variance, 'difference_i' the same on intensities "
+        "(needs I/SIGI), 'difference_sd' centres on alpha*dF_calc with the model's "
+        "unexplained power added to the variance; it cannot be twinned "
         "(default: difference).",
     )
     refine.add_argument(
@@ -1283,36 +1265,20 @@ Examples:
              "Higher = stronger denoising (default: 2.0)",
     )
 
-    twinning = parser.add_argument_group("Crystallographic twinning")
-    twinning.add_argument(
-        "--twin-law", type=str, default=None,
-        help="Twin law, e.g. 'h,-k,-h-l'. Registers the twin-aware intensity "
-             "difference row 'difference_twin_i', whose model intensities are mixed "
-             "by the law before comparison, so twinned data are fitted without "
-             "detwinning them. Needs I/SIGI on every dataset. NOT related to "
-             "--lambda-twin, which is the activation dispersion.",
-    )
-    twinning.add_argument(
-        "--twin-fraction", type=float, default=0.0,
-        help="Twin fraction (second domain's volume fraction) in [0, 0.5]. Default "
-             "0.0, which makes the twinned row numerically identical to difference_i.",
-    )
-    twinning.add_argument(
-        "--refine-twin-fraction", action="store_true", default=False,
-        help="Estimate the twin fraction from the absolute dark and light intensities "
-             "(free per-shell scale and offset, work set) before the first round and "
-             "after every scaler refit; --twin-fraction is then only reported until "
-             "the first estimate. Never fitted through the difference target, whose "
-             "gradient is biased toward 0.5 by the light model's error.",
-    )
-
     res = parser.add_argument_group("Resolution")
     add_resolution_args(res)
 
     add_general_args(parser)
 
-    args = parser.parse_args()
+    args = parser.parse_args(twin_law_argv())
     configure_logging(args)
+    twin_err = twin_args_error(
+        args, args.difference_target != "difference_sd" and not args.two_moment
+    )
+    if twin_err:
+        print(f"Error: {twin_err} Use --difference-target difference or difference_i, "
+              "without --two-moment.", file=sys.stderr)
+        return 1
 
     import torch
 
@@ -1328,30 +1294,6 @@ Examples:
         )
         return 1
     fractions = [1.0 - args.fraction, args.fraction]
-
-    if not (0.0 <= args.twin_fraction <= 0.5):
-        print(
-            f"Error: --twin-fraction must lie in [0, 0.5] (got {args.twin_fraction}).",
-            file=sys.stderr,
-        )
-        return 1
-    if args.twin_law is None and (args.twin_fraction > 0.0 or args.refine_twin_fraction):
-        print(
-            "Error: --twin-fraction/--refine-twin-fraction need --twin-law. Without a "
-            "twin law there is no twinned row to apply them to, and silently ignoring "
-            "them would hide a twinned refinement that never happened.",
-            file=sys.stderr,
-        )
-        return 1
-    if args.twin_law is not None and args.difference_target != "difference_twin_i":
-        print(
-            "Error: --twin-law was given but --difference-target is "
-            f"'{args.difference_target}'. The twinned row would be registered at weight "
-            "zero and the schedule would drive an untwinned target, so the twinning "
-            "would have no effect. Pass --difference-target difference_twin_i.",
-            file=sys.stderr,
-        )
-        return 1
 
     if not (0.0 <= args.lambda_twin <= 1.0):
         print(
@@ -1386,7 +1328,7 @@ Examples:
     difference_key = f"xray/{args.difference_target}"
     target_weights["xray/difference"] = 0.0
     target_weights["xray/difference_sd"] = 0.0
-    target_weights["xray/difference_twin_i"] = 0.0
+    target_weights["xray/difference_i"] = 0.0
     target_weights[difference_key] = weight_schedule[0]
     target_weights["similarity"] = args.similarity_weight
     user_weights, err = parse_weights(args.weights)
@@ -1493,32 +1435,18 @@ Examples:
     # --- Setup scaler ---
     log.info("Setting up joint scaler...")
 
-    scaler = setup_scaler(dc, mc, device)
-
-    # Built here rather than inside setup_loss_state so the INITIAL R-factors are
-    # already reported in the space the target will fit: an untwinned amplitude against
-    # twinned observations is wrong by percentage points, which would make the twinned
-    # run look like a failure and the untwinned one look better than it is.
-    twin_index = twin_found = None
-    rf_twin = {}
-    if args.twin_law is not None:
-        from torchref.base.reciprocal.twinning import build_twin_index, parse_twin_law
-
-        twin_index, twin_found, twin_self = build_twin_index(
-            dc.hkl, parse_twin_law(args.twin_law), dc.spacegroup
-        )
-        rf_twin = {"twin_index": twin_index, "twin_fraction": args.twin_fraction}
-        log.info(
-            f"Twin law {args.twin_law}: mate measured for {int(twin_found.sum())}/"
-            f"{len(twin_found)} reflections "
-            f"({100.0 * float(twin_found.float().mean()):.1f} %), "
-            f"{int(twin_self.sum())} self-mapped (twinning is the identity on those)"
-        )
+    scaler = setup_scaler(
+        dc, mc, device, twin_law=args.twin_law, twin_fraction=args.twin_fraction,
+        close_free_set=not args.keep_free_set,
+    )
+    if args.refine_twin_fraction:
+        estimate_twin_fraction(dc, mc, scaler)
+        scaler.refine_lbfgs_joint()
 
     if enabled(log, logging.INFO):
-        r_work_d, r_free_d = compute_rfactors(dark, data_dark, scaler, **rf_twin)
-        r_work_l, r_free_l = compute_rfactors(mixed, data_light, scaler, **rf_twin)
-        r_work_dl, r_free_dl = compute_rfactors(dark, data_light, scaler, **rf_twin)
+        r_work_d, r_free_d = compute_rfactors(dark, data_dark, scaler)
+        r_work_l, r_free_l = compute_rfactors(mixed, data_light, scaler)
+        r_work_dl, r_free_dl = compute_rfactors(dark, data_light, scaler)
         log.info(f"  Initial R-factor (dark  vs dark data):  R_work={r_work_d:.4f}  R_free={r_free_d:.4f}")
         log.info(f"  Initial R-factor (mixed vs light data): R_work={r_work_l:.4f}  R_free={r_free_l:.4f}")
         log.info(f"  Initial R-factor (dark  vs light data): R_work={r_work_dl:.4f}  R_free={r_free_dl:.4f}")
@@ -1550,17 +1478,7 @@ Examples:
         two_moment=args.two_moment,
         difference_target=args.difference_target,
         difference_config=difference_config_from_args(args),
-        twin_law=args.twin_law,
-        twin_index=twin_index,
-        twin_found=twin_found,
-        twin_fraction=args.twin_fraction,
     )
-    twin_target = state.targets.get("xray/difference_twin_i") if args.twin_law else None
-    if twin_target is not None:
-        rf_twin = {"twin_index": twin_index, "twin_fraction": twin_target.twin_fraction}
-        warn_twin_free_leakage(dc, twin_index, twin_found)
-    if args.refine_twin_fraction:
-        _update_twin_fraction(twin_target, rf_twin)
 
     if enabled(log, logging.INFO):
         log.info("Initial loss breakdown:")
@@ -1608,13 +1526,13 @@ Examples:
 
             # Update solvent masks and re-refine scaler jointly
             scaler.update_solvent()
-            scaler.refine_lbfgs_joint()
             if args.refine_twin_fraction:
-                _update_twin_fraction(twin_target, rf_twin)
+                estimate_twin_fraction(dc, mc, scaler)
+            scaler.refine_lbfgs_joint()
 
             if enabled(log, logging.INFO):
-                rw_d, rf_d = compute_rfactors(dark, data_dark, scaler, **rf_twin)
-                rw_l, rf_l = compute_rfactors(mixed, data_light, scaler, **rf_twin)
+                rw_d, rf_d = compute_rfactors(dark, data_dark, scaler)
+                rw_l, rf_l = compute_rfactors(mixed, data_light, scaler)
                 log.info(f"  R-factor (dark):  Rwork={rw_d:.4f}, Rfree={rf_d:.4f}")
                 log.info(f"  R-factor (light): Rwork={rw_l:.4f}, Rfree={rf_l:.4f}")
 
@@ -1633,9 +1551,9 @@ Examples:
     # --- Final statistics ---
     # Computed unconditionally: the deposition metadata and the results MTZ both carry
     # these, so they are not a reporting-only quantity.
-    r_work_d, r_free_d = compute_rfactors(dark, data_dark, scaler, **rf_twin)
-    r_work_l, r_free_l = compute_rfactors(mixed, data_light, scaler, **rf_twin)
-    r_work_dl, r_free_dl = compute_rfactors(dark, data_light, scaler, **rf_twin)
+    r_work_d, r_free_d = compute_rfactors(dark, data_dark, scaler)
+    r_work_l, r_free_l = compute_rfactors(mixed, data_light, scaler)
+    r_work_dl, r_free_dl = compute_rfactors(dark, data_light, scaler)
 
     if args.verbose > 0:
         print()
@@ -1847,28 +1765,26 @@ Examples:
             "n_steps": args.n_steps,
             "max_iter": args.max_iter,
             "weights": target_weights,
+            "twin_law": args.twin_law,
+            "twin_fraction": getattr(scaler, "twin_fraction", None),
+            "twin_fraction_refined": bool(args.refine_twin_fraction),
         },
         "results": {
             "r_factor_dark": dict(
                 zip(
                     ["r_work", "r_free"],
-                    compute_rfactors(dark, data_dark, scaler, **rf_twin),
+                    compute_rfactors(dark, data_dark, scaler),
                 )
             ),
             "r_factor_light": dict(
                 zip(
                     ["r_work", "r_free"],
-                    compute_rfactors(mixed, data_light, scaler, **rf_twin),
+                    compute_rfactors(mixed, data_light, scaler),
                 )
             ),
             "fractions": mixed.fractions.detach().cpu().tolist(),
             "alpha_mean": float(mc.alpha_mean),
             "lambda_twin": float(mc.lambda_twin),
-            "twin_law": args.twin_law,
-            "twin_fraction": (
-                twin_target.twin_fraction if twin_target is not None else None
-            ),
-            "twin_fraction_refined": bool(args.refine_twin_fraction),
             "sigma_alpha_sq": float(mc.sigma_alpha_sq),
             **map_diagnostics,
         },

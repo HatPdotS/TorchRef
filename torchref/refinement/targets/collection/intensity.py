@@ -212,6 +212,8 @@ class CollectionTwoMomentIntensityTarget(CollectionXrayTarget):
         return gaussian_per_refl(
             residual, torch.zeros_like(residual), var, var_floor=0.0
         )
+
+
     def get_rfactor(self) -> Dict[str, object]:
         """Per-dataset R-work / R-free against the two-moment amplitudes.
 

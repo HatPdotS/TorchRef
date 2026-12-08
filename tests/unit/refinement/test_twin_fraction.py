@@ -12,8 +12,9 @@ Pinned:
   carries its own residual variance.
 * Data indexed in the other setting of the twin law (``a`` near 1) are flagged rather
   than reported as a fraction of 0.5.
-* The twinned ``nll_i`` row equals the untwinned one at ``a = 0``, differs at ``a > 0``,
-  reports R in the twinned space, and rows without twin support refuse ``set_twin``.
+* Through a ``TwinScaler`` the ``nll_i`` row equals the untwinned one at ``a = 0`` and
+  fits twinned data better at the true ``a``, R-factors included; ``ml_i_twin`` equals
+  ``ml_i`` at ``a = 0``, prefers the true ``a``, and refuses an untwinned scaler.
 * On 6JZA (P6_2, law k,h,-l) with intensities twinned at a known fraction, the estimate
   from the model's own intensities recovers it.
 """
@@ -167,28 +168,40 @@ def test_recovers_known_fraction_on_6jza(twinned_6jza):
 
 
 @pytest.mark.integration
-def test_twinned_nll_i_target(twinned_6jza):
+def test_twin_scaler_targets(twinned_6jza):
     from torchref.refinement.targets.xray import create_xray_target
     from torchref.scaling import Scaler
+    from torchref.scaling.twin import TwinScaler
 
-    data, model, ti = twinned_6jza
+    data, model, _ = twinned_6jza
     scaler = Scaler(model, data)
     scaler.initialize()
-    target = create_xray_target(data=data, model=model, scaler=scaler, mode="nll_i")
+    nll_i = create_xray_target(data=data, model=model, scaler=scaler, mode="nll_i")
+    ml_i = create_xray_target(data=data, model=model, scaler=scaler, mode="ml_i")
+    twin_ml = create_xray_target(
+        data=data, model=model, scaler=scaler, mode="ml_i_twin"
+    )
     with torch.no_grad():
-        plain = float(target())
-        r_plain = target.get_rfactor()
-        target.set_twin(ti.index, 0.0)
-        assert float(target()) == plain
-        target.set_twin(ti.index, 0.3)
-        twinned = float(target())
-        r_twin = target.get_rfactor()
-    assert twinned < plain
-    assert r_twin[0] < r_plain[0] and r_twin[1] < r_plain[1]
-    assert target.twin_fraction == 0.3
-
-    ml = create_xray_target(data=data, model=model, scaler=scaler, mode="ml")
-    with pytest.raises(ValueError, match="does not support twinning"):
-        ml.set_twin(ti.index, 0.3)
-    with pytest.raises(ValueError, match="rows"):
-        target.set_twin(ti.index[:-1], 0.3)
+        plain, plain_ml = float(nll_i()), float(ml_i())
+        with pytest.raises(TypeError, match="TwinScaler"):
+            twin_ml()
+        TwinScaler.convert(scaler).set_twin("k,h,-l", 0.0)
+        assert float(nll_i()) == plain
+        for t in (ml_i, twin_ml):
+            t.maintenance()
+        assert float(twin_ml()) == pytest.approx(plain_ml, rel=1e-5)
+    # Each fraction is compared with the scale fitted to it, as refinement does: with
+    # the scale left unfitted, its errors are shared by h and T h, and the moment match,
+    # which takes the domains' errors as independent, is overconfident.
+    fits = {}
+    for a in (0.0, 0.3):
+        scaler.set_twin_fraction(a)
+        scaler.refine_lbfgs()
+        nll_i.maintenance()
+        twin_ml.maintenance()
+        with torch.no_grad():
+            fits[a] = float(nll_i()), float(twin_ml()), nll_i.get_rfactor()
+    assert fits[0.3][0] < fits[0.0][0]
+    assert fits[0.3][1] < fits[0.0][1]
+    (rw0, rf0), (rw3, rf3) = fits[0.0][2], fits[0.3][2]
+    assert rw3 < rw0 and rf3 < rf0

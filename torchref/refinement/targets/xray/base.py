@@ -6,14 +6,6 @@ per-reflection geometry, and the one R-factor implementation
 (:meth:`XrayTarget.get_rfactor`). Subclasses supply only the likelihood -- and, if
 they own their own scale, ``_scaled_F_calc_full``.
 
-Twinning is the one prediction modifier shared by rows: :meth:`XrayTarget.set_twin`
-replaces the scaled model intensity by its two-domain mixture
-``(1 - a) I(h) + a I(T h)`` (amplitude rows compare against its square root), in the
-same two hooks that feed the loss and the R-factor, so both always see the twinned model.
-Only rows whose likelihood stays valid for a mixed intensity declare
-``supports_twinning``; the sigma_A family does not, because its Rice/Wilson algebra
-describes one untwinned structure factor.
-
 The likelihood is supplied **per reflection**, as ``_per_refl``, so that both
 the summed loss (``forward``) and the unsummed one (:meth:`~XrayTarget.residuals`) come
 from one expression and cannot encode different objectives. ``residuals`` is what
@@ -27,7 +19,6 @@ import torch
 
 from torchref.base.metrics.rfactor import rfactor_work_free
 from torchref.base.reciprocal import get_scattering_vectors
-from torchref.base.reciprocal.twinning import twin_mix
 from torchref.refinement.model_error_estimation.sigma_a import epsilon_from_hkl
 from torchref.utils.stats import VERBOSITY_DEBUG, VERBOSITY_STANDARD, StatEntry, stat
 
@@ -67,9 +58,11 @@ class XrayTarget(DataTarget):
 
     name: str = "xray"  # Will be overridden based on work/test set
 
-    #: Whether :meth:`set_twin` is allowed: the likelihood must remain valid when the
-    #: model intensity is a twin mixture. True only for the Gaussian and least-squares
-    #: rows.
+    #: Whether the likelihood stays valid when the scaler is a
+    #: :class:`~torchref.scaling.twin.TwinScaler`, whose amplitude is the root of the
+    #: twin-mixed intensity. True for the Gaussian and least-squares rows, whose
+    #: prediction is only a mean; a Rice row describes one untwinned structure factor
+    #: and needs a twinned form of its own (``ml_i_twin``).
     supports_twinning: bool = False
 
     def __init__(
@@ -109,93 +102,6 @@ class XrayTarget(DataTarget):
         self._eps_cache: torch.Tensor = None
         self._dss_cache: torch.Tensor = None
         self._geom_dataid: int = None
-        self._twin_index: torch.Tensor = None
-        self._twin_fraction: float = 0.0
-
-    # --- twinning -------------------------------------------------------------
-
-    def set_twin(self, twin_index: torch.Tensor, twin_fraction: float) -> "XrayTarget":
-        """Fit a two-domain twin: predict ``(1 - a) I(h) + a I(T h)``.
-
-        Parameters
-        ----------
-        twin_index : torch.Tensor
-            ``(n_reflections,)`` mate rows on this target's ``data.hkl``, from
-            :func:`~torchref.base.reciprocal.twinning.build_twin_index`. Reflections whose
-            mate was not measured must be excluded from the data's masks by the caller
-            (:meth:`torchref.refinement.base_refinement.BaseRefinement.set_twin` does it);
-            here they would be predicted untwinned.
-        twin_fraction : float
-            ``a`` in ``[0, 0.5]``. Held as a plain float, not a parameter: estimate it with
-            :func:`~torchref.refinement.model_error_estimation.twin_fraction.estimate_twin_fraction`
-            rather than by gradient, which is biased (see that module).
-
-        Returns
-        -------
-        XrayTarget
-            ``self``.
-
-        Raises
-        ------
-        ValueError
-            If the row does not support twinning, the index does not match the data, or
-            the fraction is outside ``[0, 0.5]``.
-
-        Warnings
-        --------
-        The index is tied to ``data.hkl`` as it is now. Filtering the data afterwards
-        (``filter_by_resolution``, reindexing) invalidates it; rebuild and set it again.
-        """
-        if not self.supports_twinning:
-            raise ValueError(
-                f"{type(self).__name__} does not support twinning: its likelihood "
-                "describes one untwinned structure factor. Use 'nll_i', 'nll' or 'ls'."
-            )
-        if not 0.0 <= float(twin_fraction) <= 0.5:
-            raise ValueError(f"twin_fraction must lie in [0, 0.5], got {twin_fraction}")
-        if self._data is not None and len(twin_index) != len(self._data.hkl):
-            raise ValueError(
-                f"twin_index has {len(twin_index)} rows, the data {len(self._data.hkl)}"
-            )
-        self._twin_index = twin_index.to(self._data.hkl.device if self._data is not None
-                                         else twin_index.device)
-        self._twin_fraction = float(twin_fraction)
-        return self
-
-    def clear_twin(self) -> "XrayTarget":
-        """Return to the untwinned prediction."""
-        self._twin_index = None
-        self._twin_fraction = 0.0
-        return self
-
-    @property
-    def twin_fraction(self) -> float:
-        """The twin fraction in use; 0.0 when untwinned."""
-        return self._twin_fraction if self._twin_index is not None else 0.0
-
-    def _twinned(self, intensity: torch.Tensor) -> torch.Tensor:
-        """Full-size intensities, twin-mixed when a twin is set."""
-        if self._twin_index is None:
-            return intensity
-        if len(self._twin_index) != intensity.shape[-1]:
-            raise ValueError(
-                f"twin_index has {len(self._twin_index)} rows but the prediction has "
-                f"{intensity.shape[-1]}; the data changed since set_twin -- rebuild the "
-                "twin index"
-            )
-        return twin_mix(intensity, self._twin_index, self._twin_fraction)
-
-    def get_I_calc_scaled(self, hkl=None, recalc=False, fcalc=None):
-        """Scaled model intensities, twin-mixed when a twin is set.
-
-        See :meth:`~torchref.refinement.targets.base.DataTarget.get_I_calc_scaled`. The
-        mixture needs the full reflection list, so an explicit ``hkl`` is refused while
-        a twin is set.
-        """
-        intensity = super().get_I_calc_scaled(hkl, recalc=recalc, fcalc=fcalc)
-        if self._twin_index is not None and hkl is not None:
-            raise ValueError("a twinned prediction is defined on the data's hkl only")
-        return self._twinned(intensity)
 
     def _geom(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """``(epsilon, d_star_sq)`` over the full data HKL. Both are model-independent
@@ -331,14 +237,8 @@ class XrayTarget(DataTarget):
         scale hook: the loss, :meth:`residuals` and :meth:`get_rfactor` all read it.
         """
         if fcalc is not None:
-            amp = self.get_F_calc_scaled(fcalc=fcalc)
-        else:
-            amp = self.get_F_calc_scaled(recalc=False)
-        if self._twin_index is None:
-            return amp
-        # Twinning is incoherent, so an amplitude row compares against the root of the
-        # mixed intensity; the clamp only guards rounding, both terms are non-negative.
-        return torch.sqrt(self._twinned(amp**2).clamp(min=0.0))
+            return self.get_F_calc_scaled(fcalc=fcalc)
+        return self.get_F_calc_scaled(recalc=False)
 
     def get_rfactor(self, fcalc: torch.Tensor = None):
         """Compute ``(R_work, R_free)`` for this target.

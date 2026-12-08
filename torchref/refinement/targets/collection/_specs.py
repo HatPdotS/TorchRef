@@ -4,7 +4,7 @@ The multi-dataset mirror of :mod:`torchref.refinement.targets.xray._specs`, with
 invariants checked the same way at import: unique names, and **one class per row**, so
 dispatch is ``spec.target_cls(**kwargs)`` with nothing to branch on.
 
-Five rows over two axes -- what the loss compares (a difference from the collection mean,
+Six rows over two axes -- what the loss compares (a difference from the collection mean,
 or each dataset absolutely) and in which observable:
 
 ====================  ===========  ==============================================
@@ -16,6 +16,7 @@ row                   observable   compares
                                    ``beta_model + sigma^2`` from a shell-free fit
 ``two_moment``        intensity    ``|F(alpha)|^2 + sigma_alpha^2 |dF|^2``
 ``ml``                amplitude    each dataset absolutely, at a shared Luzzati beta
+``ml_twin``           amplitude    as ``ml`` for a twin, the domains moment-matched
 ====================  ===========  ==============================================
 
 The absolute ``ml`` channel constrains the overall level when all component models
@@ -30,9 +31,9 @@ from .intensity import CollectionTwoMomentIntensityTarget
 from .xray import (
     CollectionDifferenceIntensityTarget,
     CollectionDifferenceSigmaDTarget,
-    CollectionTwinnedDifferenceIntensityTarget,
     CollectionDifferenceTarget,
     CollectionMLTarget,
+    CollectionMLTwinTarget,
 )
 
 @dataclass(frozen=True)
@@ -139,13 +140,6 @@ COLLECTION_XRAY_TARGETS = CollectionXrayTargetTable(
             "conversion that reshapes the weak tail.",
         ),
         CollectionXrayTargetSpec(
-            name="difference_twin_i",
-            target_cls=CollectionTwinnedDifferenceIntensityTarget,
-            observable="intensity",
-            doc="As 'difference_i' with the model intensities mixed by the twin law "
-            "before comparison, so twinned data are fitted without detwinning them.",
-        ),
-        CollectionXrayTargetSpec(
             name="difference_sd",
             target_cls=CollectionDifferenceSigmaDTarget,
             doc="As 'difference', centred on alpha * dF_calc with the unexplained "
@@ -164,6 +158,12 @@ COLLECTION_XRAY_TARGETS = CollectionXrayTargetTable(
             target_cls=CollectionMLTarget,
             doc="Read MLF per dataset at one shared Luzzati beta fitted on the pooled "
             "free reflections. The absolute channel.",
+        ),
+        CollectionXrayTargetSpec(
+            name="ml_twin",
+            target_cls=CollectionMLTwinTarget,
+            doc="The absolute channel for a twinned collection: 'ml' with each "
+            "reflection's two domains moment-matched to one Rice.",
         ),
     )
 )

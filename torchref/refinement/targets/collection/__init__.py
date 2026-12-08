@@ -17,10 +17,10 @@ from .intensity import CollectionTwoMomentIntensityTarget
 from .multimodel import MultiModelADPTarget, MultiModelGeometryTarget
 from .xray import (
     CollectionDifferenceIntensityTarget,
-    CollectionTwinnedDifferenceIntensityTarget,
     CollectionDifferenceSigmaDTarget,
     CollectionDifferenceTarget,
     CollectionMLTarget,
+    CollectionMLTwinTarget,
 )
 from ._specs import (  # noqa: E402  (imports the rows above)
     COLLECTION_XRAY_TARGETS,
@@ -39,9 +39,9 @@ __all__ = [
     "CollectionTwoMomentIntensityTarget",
     "CollectionDifferenceTarget",
     "CollectionDifferenceIntensityTarget",
-    "CollectionTwinnedDifferenceIntensityTarget",
     "CollectionDifferenceSigmaDTarget",
     "CollectionMLTarget",
+    "CollectionMLTwinTarget",
     "MultiModelGeometryTarget",
     "MultiModelADPTarget",
 ]

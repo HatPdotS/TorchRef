@@ -146,6 +146,10 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
         hydrogens: str = "keep",
         hydrogen_mode: str = "atoms",
         hydrogens_in_xray: bool = True,
+        twin_law: Optional[str] = None,
+        twin_fraction: float = 0.0,
+        refine_twin_fraction: bool = False,
+        twin_close_free_set: bool = True,
     ):
         """Initialize Refinement, fully if ``data_file`` and ``pdb`` are both given.
 
@@ -224,6 +228,19 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
         hydrogens_in_xray : bool, optional
             Whether hydrogens contribute to the structure factors. Default True. They
             take part in the restraints either way.
+        twin_law : str, optional
+            Reciprocal-space law of a two-domain twin, e.g. ``'-h,-k,l'``. Given, the data
+            are refined as twinned from the first scale fit on; see :meth:`set_twin`.
+            ``xray_mode`` must support twinning (``ml_i_twin``, ``nll_i``, ``nll``,
+            ``ls``).
+        twin_fraction : float, optional
+            Starting or fixed twin fraction in ``[0, 0.5]``. Default 0.
+        refine_twin_fraction : bool, optional
+            Estimate the fraction after the first scale fit and at every scale refresh.
+            Default False.
+        twin_close_free_set : bool, optional
+            Keep twin mates in one set by moving work reflections whose mate is free
+            into the free set. Default True.
 
         Raises
         ------
@@ -383,12 +400,20 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
                 reflections_per_parameter=self.reflections_per_adp_parameter,
             )
             self.setup_scaler()
+            if twin_law is not None:
+                # Before the targets: the twin mask and the closed free set change the
+                # subsets they are built on, and the first scale fit must be twinned.
+                self._install_twin(twin_law, twin_fraction, twin_close_free_set)
             # The CIF path went in at construction; build the restraints over it now.
             self.model.restraints
             self._freeze_unrestrained_residues()
 
             # Initialize target functions (instantiated once, evaluated each iteration)
             self._init_targets()
+            if twin_law is not None and refine_twin_fraction:
+                self._twin["refine"] = True
+                self.refine_twin_fraction()
+                self.refine_scaler()
 
         except Exception as e:
             if get_debug_checks():
@@ -489,6 +514,15 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
 
     def _build_xray_targets(self, mode: str) -> None:
         """Build the work/test x-ray targets for ``mode`` with the full configuration."""
+        if getattr(self, "_twin", None) is not None:
+            from .targets.xray._specs import XRAY_TARGETS
+
+            if not XRAY_TARGETS.by_name(mode).target_cls.supports_twinning:
+                raise ValueError(
+                    f"x-ray mode {mode!r} cannot be twinned: its likelihood describes one "
+                    "untwinned structure factor. Use 'ml_i_twin' (intensities) or "
+                    "'nll_i', 'nll', 'ls'."
+                )
         kw = self._xray_target_kwargs()
         self.xray_target_work = create_xray_target(
             mode=mode, use_work_set=True, **kw
@@ -497,32 +531,41 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
             mode=mode, use_work_set=False, **kw
         )
         self.xray_mode = mode
-        if getattr(self, "_twin", None) is not None:
-            self._apply_twin()
 
     # ------------------------------------------------------------------
     # Twinning.
     # ------------------------------------------------------------------
 
     def set_twin(
-        self, twin_law: str, twin_fraction: float = 0.0, refine_fraction: bool = False
+        self,
+        twin_law: str,
+        twin_fraction: float = 0.0,
+        refine_fraction: bool = False,
+        close_free_set: bool = True,
     ) -> "Refinement":
         """Refine against data from a two-domain twin.
 
-        The model intensity becomes ``(1 - a) I(h) + a I(T h)`` in the x-ray targets,
-        their R-factors and the scaler's fit; reflections whose twin mate is not in the
-        data are masked (mask ``"twin_mate"``), since they cannot be predicted.
+        Converts the scaler in place into a :class:`~torchref.scaling.twin.TwinScaler`,
+        so the losses, the R-factors and the scale fit all see
+        ``(1 - a) I(h) + a I(T h)``, and rebuilds the x-ray targets, whose mode must
+        support twinning (``ml_i_twin``, ``nll_i``, ``nll``, ``ls``). Reflections whose
+        mate is not in the data are masked (``masks["twin_mate"]``). The constructor's
+        ``twin_law`` does the same before the first scale fit.
 
         Parameters
         ----------
         twin_law : str
-            Twin law in reciprocal space, e.g. ``'k,h,-l'``; see
+            Twin law in reciprocal space, e.g. ``'-h,-k,l'``; see
             :func:`~torchref.base.reciprocal.twinning.parse_twin_law`.
         twin_fraction : float, optional
             Starting or fixed ``a`` in ``[0, 0.5]``. Default 0.
         refine_fraction : bool, optional
-            Re-estimate ``a`` now and at every scale refresh of :meth:`refine` /
-            :meth:`refine_everything`, with :meth:`refine_twin_fraction`. Default False.
+            Estimate ``a`` now and at every scale refresh with
+            :meth:`refine_twin_fraction`. Default False.
+        close_free_set : bool, optional
+            Move every work reflection whose mate is free into the free set, so no free
+            reflection is predicted from a working one. Default True: deposited free
+            sets ignore twinning, and R-free is then optimistic.
 
         Returns
         -------
@@ -532,51 +575,51 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
         Raises
         ------
         ValueError
-            If the x-ray target mode cannot be twinned (the sigma_A family); use
-            ``nll_i``, ``nll`` or ``ls``.
+            If the x-ray mode cannot be twinned.
 
         Warnings
         --------
         The twin index is built on the data as loaded. Call this after any resolution
         cut or reindexing of ``reflection_data``.
         """
-        from torchref.base.reciprocal.twinning import build_twin_index, parse_twin_law
+        self._install_twin(twin_law, twin_fraction, close_free_set)
+        self._build_xray_targets(self.xray_mode)
+        self.reset_loss_state()
+        if refine_fraction:
+            self._twin["refine"] = True
+            self.refine_twin_fraction()
+            self.refine_scaler()
+        return self
 
+    def _install_twin(self, twin_law, twin_fraction, close_free) -> None:
+        """Twin the scaler, mask unmatched reflections and close the free set."""
+        from torchref.base.reciprocal.twinning import close_free_set
+        from torchref.scaling.twin import TwinScaler
+
+        if not isinstance(self.scaler, TwinScaler):
+            TwinScaler.convert(self.scaler)
+        index = self.scaler.set_twin(twin_law, twin_fraction)
         data = self.reflection_data
-        index = build_twin_index(data.hkl, parse_twin_law(twin_law), data.spacegroup)
         data.masks["twin_mate"] = index.found
+        n_moved = 0
+        if close_free and data.rfree_flags is not None:
+            flags = data.rfree_flags
+            free = flags == 0
+            moved = close_free_set(free, index.index, index.found) & ~free & (flags == 1)
+            n_moved = int(moved.sum())
+            data.rfree_flags = torch.where(moved, torch.zeros_like(flags), flags)
         self._twin = {
             "law": twin_law,
-            "index": index,
             "fraction": float(twin_fraction),
-            "refine": bool(refine_fraction),
+            "refine": False,
             "estimate": None,
         }
-        self._apply_twin()
-        # The mask changed the work/free subsets, which the loss state's weighting read.
-        self.reset_loss_state()
-        n = len(index.found)
         log.info(
-            f"Twin law {twin_law}: mate measured for {int(index.found.sum())}/{n} "
-            f"reflections, {int(index.self_mapped.sum())} self-mapped; "
-            f"twin fraction {twin_fraction:.4f}"
-            + (" (refined)" if refine_fraction else " (fixed)")
+            f"Twin law {twin_law}: mate measured for {int(index.found.sum())}/"
+            f"{len(index.found)} reflections, {int(index.self_mapped.sum())} self-mapped; "
+            f"twin fraction {twin_fraction:.4f}; {n_moved} work reflections moved to the "
+            "free set to keep twin mates together"
         )
-        if data.rfree_flags is not None:
-            from torchref.base.reciprocal.twinning import twin_free_leakage
-
-            leak, n_free = twin_free_leakage(
-                ~data.rfree_flags.to(torch.bool), index.index, index.found
-            )
-            if leak > 0.01:
-                log.warning(
-                    f"{100 * leak:.1f} % of {n_free} free reflections have their twin "
-                    "mate in the working set, so R-free is optimistic under twinning; "
-                    "use free flags that keep twin mates in the same set."
-                )
-        if refine_fraction:
-            self.refine_twin_fraction()
-        return self
 
     @property
     def twin_fraction(self) -> Optional[float]:
@@ -584,23 +627,14 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
         twin = getattr(self, "_twin", None)
         return None if twin is None else twin["fraction"]
 
-    def _apply_twin(self) -> None:
-        """Push the current twin index and fraction to the x-ray targets and scaler."""
-        twin = self._twin
-        idx, a = twin["index"].index, twin["fraction"]
-        for target in (self.xray_target_work, self.xray_target_test):
-            target.set_twin(idx, a)
-        if getattr(self, "scaler", None) is not None and hasattr(self.scaler, "set_twin"):
-            self.scaler.set_twin(idx, a)
-
     def refine_twin_fraction(self):
         """Re-estimate the twin fraction from the work-set intensities and apply it.
 
         Uses :func:`~torchref.refinement.model_error_estimation.twin_fraction.estimate_twin_fraction`
-        at the current coordinates and scale -- a profile over ``a`` with a free slope and
-        intercept per resolution shell, not a gradient step of the x-ray target, which is
-        biased toward 0.5 by model error (see that module). Amplitude-only data are
-        squared.
+        on the scaler's **untwinned** prediction at the current coordinates and scale --
+        a profile over ``a`` with a free slope and intercept per resolution shell, not a
+        gradient step of the x-ray target, which is biased toward 0.5 by model error
+        (see that module). Amplitude-only data are squared.
 
         Returns
         -------
@@ -614,21 +648,18 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
         twin = getattr(self, "_twin", None)
         if twin is None:
             raise RuntimeError("set_twin() first: no twin law is set")
-        data = self.reflection_data
-        sub = data.work
+        sub = self.reflection_data.work
         with torch.no_grad():
-            I_calc = self.get_fcalc_scaled(recalc=True).abs() ** 2
+            I_calc = self.scaler.untwinned(self.get_fcalc(recalc=True)).abs() ** 2
             obs_sub = sub.I if sub.I is not None else sub.F**2
             I_obs = torch.full_like(I_calc, float("nan"))
             I_obs[sub.indices] = obs_sub.to(I_calc.dtype)
-            mask = torch.isfinite(I_obs) & twin["index"].found
+            mask = torch.isfinite(I_obs) & self.scaler.twin_found
             _, dss = self.xray_target_work._geom()
-            est = estimate_twin_fraction(
-                I_obs, I_calc, twin["index"].index, mask, dss
-            )
+            est = estimate_twin_fraction(I_obs, I_calc, self.scaler.twin_index, mask, dss)
+        self.scaler.set_twin_fraction(est.twin_fraction)
         twin["fraction"] = est.twin_fraction
         twin["estimate"] = est
-        self._apply_twin()
         log.info(
             f"Twin fraction estimate: {est.twin_fraction:.4f} +- {est.stderr:.4f} "
             f"({est.n_reflections} work reflections)"
@@ -950,6 +981,11 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
             n_iso_coeff=self.n_iso_coeff,
             device=self.device,
         )
+        twin = getattr(self, "_twin", None)
+        if twin is not None:
+            from torchref.scaling.twin import TwinScaler
+
+            TwinScaler.convert(self.scaler).set_twin(twin["law"], twin["fraction"])
 
     def _sync_model_cell_to_data(
         self,

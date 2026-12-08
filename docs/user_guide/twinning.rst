@@ -16,16 +16,15 @@ Running a twinned refinement
 
 .. code-block:: bash
 
-   torchref.refine -m model.pdb -sf data.mtz -o out --xray-mode nll_i \
-       --twin-law k,h,-l --refine-twin-fraction
+   torchref.refine -m model.pdb -sf data.mtz -o out \
+       --twin-law -h,-k,l --refine-twin-fraction
 
 ``--twin-law`` takes the law in reciprocal-space notation (``h,-k,-h-l``,
-``-h,-k,l``, …). It must be an integer involution with determinant ±1; anything else
-is refused. ``--twin-fraction`` fixes ``a``, or gives its start value with
-``--refine-twin-fraction``. The X-ray modes that support twinning are ``nll``,
-``ls``, ``ls_wunit_k1`` and ``nll_i``. The intensity mode ``nll_i`` is the natural
-choice, because the twin mixture is linear in intensity. The ``ml`` modes refuse a twin
-law.
+``-h,-k,l``, …), written as it stands even when it starts with ``-``. It must be an
+integer involution with determinant ±1; anything else is refused, including laws that
+are fractional in the data's setting. ``--twin-fraction`` fixes ``a``, or gives its
+start value with ``--refine-twin-fraction``. Without ``--xray-mode`` the mode becomes
+``ml_i_twin``, which needs intensities.
 
 From Python:
 
@@ -34,69 +33,116 @@ From Python:
    from torchref import LBFGSRefinement
 
    refinement = LBFGSRefinement(data_file="data.mtz", pdb="model.pdb",
-                                target_mode="nll_i")
-   refinement.set_twin("k,h,-l", twin_fraction=0.1, refine_fraction=True)
-   refinement.refine_everything()
+                                target_mode="ml_i_twin", twin_law="-h,-k,l",
+                                refine_twin_fraction=True)
+   refinement.refine(macro_cycles=5)
    print(refinement.twin_fraction, refinement.get_rfactor())
 
-``set_twin`` builds the twin-mate index, masks reflections whose mate was not measured
-(``data.masks["twin_mate"]``), and passes the law to the X-ray targets and the scaler.
-R-work and R-free are then computed from the twinned prediction, everywhere they are
-reported.
+``Refinement.set_twin`` does the same on a refinement that already exists.
 
-Time-resolved difference refinement takes the same flags with
-``--difference-target difference_twin_i``:
+Where twinning lives
+--------------------
 
-.. code-block:: bash
+Twinning is part of the observation model, after each domain's scale, anisotropy and
+bulk solvent and before any likelihood, so it lives in the scaler.
+:class:`~torchref.scaling.twin.TwinScaler` (and
+:class:`~torchref.scaling.twin.CollectionTwinScaler` for ``torchref.difference-refine``)
+applies the mixture as the last step of its forward pass. Its output stays complex: the
+modulus is the root of the mixed intensity, the phase that of the first domain, which
+maps and written MTZ files use. Every consumer of the scaled model therefore sees the
+twinned prediction: the losses, the R-factors, the scale fit. Reflections whose mate was
+not measured cannot be predicted and are masked (``masks["twin_mate"]``).
 
-   torchref.difference-refine ... --difference-target difference_twin_i \
-       --twin-law k,h,-l --twin-fraction 0.2 --refine-twin-fraction
+Bulk solvent enters each domain's amplitude before the mixture, as it must. Terms that
+depend on resolution only commute with the mixture for merohedral laws (``|Th| = |h|``);
+the anisotropic scale does too when ``T U T^T = U``, which holds for every merohedral
+twin in the uniaxial systems and in cubic. For a pseudo-merohedral law the mate's term
+carries the scale evaluated at ``T h``, which treats the anisotropy as intrinsic to each
+domain.
+
+Which targets can be twinned
+----------------------------
+
+A Gaussian or least-squares likelihood predicts only a mean, so ``nll``, ``ls``,
+``ls_wunit_k1`` and ``nll_i`` (and the collection ``difference`` and ``difference_i``
+rows) are valid with the twinned prediction as they stand. A Rice likelihood describes
+one untwinned structure factor: with model error the twinned true intensity
+:math:`(1-a)J_1 + aJ_2` is no longer Rice-distributed. ``ml_i_twin`` (and the collection
+``ml_twin`` channel) replace it by the single Rice with the same mean and variance,
+computed per reflection from both domains' centres :math:`\alpha|F_{calc}|` at ``h``
+and ``T h``, and evaluate ``ml_i`` (respectively Read MLF) on that. The match is exact at
+``a = 0`` and without model error. Against the full two-domain likelihood its NLL
+differs by a median of 0.01–0.05 per reflection, against 0.04–0.24 for a Rice about the
+root of the mixed intensity. The other rows refuse a twin law.
+
+The match takes the two domains' model errors as independent. Errors that ``h`` and
+``T h`` share -- an unfitted scale or solvent model, both functions of resolution only --
+do not average out in the mixture, and while they dominate, the matched variance is too
+small. Refinement fits the twinned scale before the first target evaluation, so this
+shows only when a target is evaluated against an unfitted scaler.
 
 How the twin fraction is estimated
 ----------------------------------
 
 With ``--refine-twin-fraction`` the fraction is **not** a parameter of the X-ray
-target. Fitting ``a`` through the target is biased toward 0.5 whenever the model is
-imperfect: ``I_calc(h)`` and ``I_calc(Th)`` carry independent errors, the mixture
-averages them, and a larger ``a`` shrinks the predicted contrast to what an inaccurate
-model should predict. Against a light-minus-dark *difference*, the least accurate part
-of any model, it is large.
+target. Fitted through a target that has no model-error term, it is biased toward 0.5:
+``I_calc(h)`` and ``I_calc(Th)`` carry independent errors, the mixture averages them, and
+a larger ``a`` shrinks the predicted contrast to what an inaccurate model should predict.
 
 Instead,
 :func:`~torchref.refinement.model_error_estimation.twin_fraction.estimate_twin_fraction`
-estimates ``a`` from the absolute work-set intensities, before refinement and after
-every scale refresh. Each resolution shell gets its own slope, intercept and residual
-variance, profiled out in closed form, and the weights are uniform within a shell.
-The slope and intercept absorb the model error that ``a`` would otherwise take on.
-The per-shell variance keeps the lowest shell, whose solvent and scale errors are the
-same for ``h`` and ``Th``, from dominating. Do not pass ``sigma`` weights unless the
-model error is negligible: ``sigma(I)`` grows with the true intensity, and the weights
-then reintroduce the bias.
+estimates ``a`` from the absolute work-set intensities against the scaler's untwinned
+prediction, after the first scale fit and at every scale refresh. Each resolution shell
+gets its own slope, intercept and residual variance, profiled out in closed form, and
+the weights are uniform within a shell. ``torchref.difference-refine`` pools the dark
+and light datasets.
 
 Two diagnostics come with the estimate:
 
 * ``alternative_setting`` is set (and logged as a warning) when the data fit ``1 - a``
   far better than ``a``. The data are then indexed in the other setting of the twin
-  law relative to the model, a common outcome of resolving an indexing ambiguity
-  against a different reference. Reindex the reflections with the twin law; the
-  reported fraction is meaningless.
+  law relative to the model. Reindex the reflections with the twin law; the reported
+  fraction is meaningless.
 * ``shell_fractions`` gives the estimate per shell. A steady rise with resolution means
-  the true intensities of twin mates are correlated (NCS close to the twin axis), and
-  the high-resolution shells, where the model is poorest, read that as twinning. The
-  overall estimate is then high and the low-resolution shells are closer to the truth.
+  the true intensities of twin mates are correlated (NCS close to the twin axis).
 
 Free reflections and twinning
 -----------------------------
 
 Under a twin model a free reflection's prediction depends on its mate. If the mate is
-in the working set, R-free is optimistic, and TorchRef warns with the fraction of free
-reflections affected. Use free flags that put both members of every twin pair in the
-same set (a reflection is free if it or its mate is free).
+in the working set, R-free is optimistic. Deposited free sets ignore twinning: on the
+AlphaFold-start benchmark a median 93 % of free reflections had their mate in the
+working set, and over the benchmark's structure–law pairs it raised the mean apparent
+R-free gain of twin refinement from 0.005 to 0.025.
+
+By default a twinned refinement therefore **closes** the free set: a work reflection
+whose mate is free becomes free, and the number moved is logged. That roughly doubles
+a random free set. The moved reflections were in the input's working set, so a model
+already refined against that set carries memory of them into R-free; when that matters,
+choose twin-aware flags before refining instead. ``--keep-free-set`` keeps the input
+set as it is.
+
+``torchref.uniform-rfree --twin-law`` gives every twin pair of a new set one flag,
+keeping the free fraction, and closes an inherited set.
+``ReflectionData.generate_rfree_flags(twin_law=...)`` draws twin mates as one group,
+as it already does for Bijvoet mates.
+
+Time-resolved difference refinement
+-----------------------------------
+
+.. code-block:: bash
+
+   torchref.difference-refine ... --difference-target difference_i \
+       --twin-law k,h,-l --refine-twin-fraction
+
+A timepoint's model is a coherent mixture of states (structure factors add within one
+unit cell); the collection scaler squares it after scaling, and the twin mixture of the
+two incoherent domains comes last. ``difference`` and ``difference_i`` may drive the
+schedule under a twin; ``difference_sd`` and ``--two-moment`` cannot be twinned.
 
 Limitations
 -----------
 
 * Two domains, one twin law.
-* The joint dark/light scaler fit of ``torchref.difference-refine`` does not include
-  the twin; the targets and the fraction estimate do.
-* Reflections whose mate was not measured are excluded from the X-ray target.
+* Friedel-merged data only.
+* Laws that are fractional in the data's setting (some centred cells) are refused.

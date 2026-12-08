@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Dict, List, NamedTuple
 import torch
 
 from torchref._logging import get_logger
+
 from torchref.base.metrics.rfactor import rfactor_work_free
 from torchref.base.targets.xray_likelihoods import (
     SIGMA_FLOOR_ABS,
@@ -32,8 +33,6 @@ from torchref.utils.stats import (
 
 from ._util import _scale_fcalc
 
-log = get_logger(__name__)
-
 if TYPE_CHECKING:
     from torchref.io.datasets.collection import DatasetCollection
     from torchref.model.model_collection import ModelCollection
@@ -43,6 +42,9 @@ if TYPE_CHECKING:
 # Percentiles reported for the per-dataset R-factor distribution.
 _R_PERCENTILES = (0.10, 0.25, 0.50, 0.75, 0.90)
 _R_PCT_LABELS = ("p10", "p25", "p50", "p75", "p90")
+
+
+log = get_logger(__name__)
 
 
 class CollectionLossInputs(NamedTuple):
@@ -129,6 +131,13 @@ class CollectionXrayTarget(Target):
         precedence over ``use_work_set``; derived from it if None.
     """
 
+    #: Whether the likelihood stays valid when the scaler is a
+    #: :class:`~torchref.scaling.twin.CollectionTwinScaler`, whose amplitudes are the
+    #: roots of twin-mixed intensities. True for the Gaussian difference rows; a Rice
+    #: row needs a twinned form (``ml_twin``), and the two-moment row needs the batched
+    #: scaler path, which a twin cannot provide.
+    supports_twinning: bool = False
+
     name: str = "collection_xray"
 
     #: Which measured column this row fits: ``"amplitude"`` or ``"intensity"``. Declared
@@ -194,41 +203,6 @@ class CollectionXrayTarget(Target):
             if hasattr(bm, "reset_cache"):
                 bm.reset_cache()
 
-    def _scaled_amp_full(self, data, model, recalc: bool = True) -> torch.Tensor:
-        """Full-size, scaled ``|F_calc|`` for one data-model pair, on the canonical
-        ASU index with anomalous mates kept distinct. ``recalc=True`` (default) is for
-        the no-grad R-factor path -- it neither reuses nor leaves a cached tensor that
-        would break gradient flow. The loss path passes False, after
-        ``_reset_model_caches()``.
-        """
-        fcalc = data.structure_factors(model, recalc=recalc)
-        return torch.abs(_scale_fcalc(self._scaler, fcalc, model))
-
-    def _stack_observations(self, keys: List[str]):
-        """``(obs, sigma)``, each ``(N, n_hkl)``, in this row's observable.
-
-        Collection accessors read live dataset views and name any member missing
-        an intensity column.
-        """
-        dc = self._dataset_collection
-        if self.observable == "intensity":
-            return dc.stack_I_obs(keys), dc.stack_I_sigma(keys)
-        return dc.stack_F_obs(keys), dc.stack_F_sigma(keys)
-
-    def _stack_model(self, keys: List[str], recalc: bool = False) -> torch.Tensor:
-        """The model prediction, ``(N, n_hkl)``, in this row's observable.
-
-        Default is the per-dataset scaled amplitude (squared for an intensity row). Rows
-        whose prediction is not a function of one dataset at a time -- the two-moment
-        model, which mixes shared components across timepoints -- override this.
-        """
-        dc = self._dataset_collection
-        mc = self._model_collection
-        amp = torch.stack(
-            [self._scaled_amp_full(dc[k], mc[k], recalc=recalc) for k in keys]
-        )
-        return amp**2 if self.observable == "intensity" else amp
-
     def calibrate_base_weight(
         self, reference, parameters, ratio: float = 1.0, floor: float = 1e-12
     ) -> float:
@@ -271,7 +245,9 @@ class CollectionXrayTarget(Target):
             grads = torch.autograd.grad(
                 target.forward(), params, retain_graph=False, allow_unused=True
             )
-            total = sum(float((g.detach() ** 2).sum()) for g in grads if g is not None)
+            total = sum(
+                float((g.detach() ** 2).sum()) for g in grads if g is not None
+            )
             return (total**0.5) / scale_out
 
         saved = self.base_weight
@@ -284,17 +260,52 @@ class CollectionXrayTarget(Target):
         ref = _grad_norm(reference)
         if own <= floor:
             log.info(
-                f"  {self.name} calibration: own gradient is ~0, leaving "
+                "  two-moment calibration: own gradient is ~0, leaving "
                 f"base_weight at {self.base_weight:.4g}"
             )
             return self.base_weight
 
         self.base_weight = float(ratio * max(ref, floor) / own)
         log.info(
-            f"  {self.name} weight calibration: |grad_ref|={ref:.4g}, "
+            f"  two-moment weight calibration: |grad_ref|={ref:.4g}, "
             f"|grad_self|={own:.4g}  ->  base_weight={self.base_weight:.4g}"
         )
         return self.base_weight
+
+    def _scaled_amp_full(self, data, model, recalc: bool = True) -> torch.Tensor:
+        """Full-size, scaled ``|F_calc|`` for one data-model pair, on the canonical
+        ASU index with anomalous mates kept distinct. ``recalc=True`` (default) is for
+        the no-grad R-factor path -- it neither reuses nor leaves a cached tensor that
+        would break gradient flow. The loss path passes False, after
+        ``_reset_model_caches()``.
+        """
+        fcalc = data.structure_factors(model, recalc=recalc)
+        return torch.abs(_scale_fcalc(self._scaler, fcalc, model))
+
+    def _stack_observations(self, keys: List[str]):
+        """``(obs, sigma)``, each ``(N, n_hkl)``, in this row's observable.
+
+        Collection accessors read live dataset views and name any member missing
+        an intensity column.
+        """
+        dc = self._dataset_collection
+        if self.observable == "intensity":
+            return dc.stack_I_obs(keys), dc.stack_I_sigma(keys)
+        return dc.stack_F_obs(keys), dc.stack_F_sigma(keys)
+
+    def _stack_model(self, keys: List[str], recalc: bool = False) -> torch.Tensor:
+        """The model prediction, ``(N, n_hkl)``, in this row's observable.
+
+        Default is the per-dataset scaled amplitude (squared for an intensity row). Rows
+        whose prediction is not a function of one dataset at a time -- the two-moment
+        model, which mixes shared components across timepoints -- override this.
+        """
+        dc = self._dataset_collection
+        mc = self._model_collection
+        amp = torch.stack(
+            [self._scaled_amp_full(dc[k], mc[k], recalc=recalc) for k in keys]
+        )
+        return amp**2 if self.observable == "intensity" else amp
 
     def _sigma_floor(self, sigma: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         """Floor for ``sigma``, at :data:`SIGMA_FLOOR_FRAC` of its median over ``mask``.
@@ -384,16 +395,6 @@ class CollectionXrayTarget(Target):
             )
         return self._per_refl(self._loss_inputs(recalc=True))
 
-    def _rfactor_amp(self, data, model) -> torch.Tensor:
-        """``|F|`` to compare against ``F_obs`` in an R-factor.
-
-        Defaults to the scaled model amplitude, which is what the loss sees. A row that
-        modifies the prediction before it meets the data -- twinning, for instance --
-        overrides this so the R-factor is computed in the same space as the loss;
-        otherwise it reports a model the refinement never fitted.
-        """
-        return self._scaled_amp_full(data, model)
-
     def get_rfactor(self) -> Dict[str, object]:
         """Per-dataset R-work / R-free plus percentile summaries.
 
@@ -419,7 +420,7 @@ class CollectionXrayTarget(Target):
             for key in self._keys():
                 data = dc[key]
                 model = mc[key]
-                amp = self._rfactor_amp(data, model)
+                amp = self._scaled_amp_full(data, model)
                 rwork, rfree = rfactor_work_free(data, amp)
                 per_dataset[key] = (rwork, rfree)
                 rworks.append(rwork)

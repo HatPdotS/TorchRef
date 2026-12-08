@@ -33,6 +33,7 @@ __all__ = [
     "acentric_intensity_nll",
     "centric_intensity_nll",
     "ml_intensity_nll_per_refl",
+    "twin_moment_match",
 ]
 
 LOG_2PI = math.log(2.0 * math.pi)
@@ -411,3 +412,68 @@ def ml_intensity_nll_per_refl(
                 ),
             )
     return out
+
+
+def twin_moment_match(
+    A1: torch.Tensor,
+    A2: torch.Tensor,
+    S1: torch.Tensor,
+    S2: torch.Tensor,
+    centric1: torch.Tensor,
+    centric2: torch.Tensor,
+    twin_fraction: float,
+):
+    """One Rice ``(A', Sigma')`` with the moments of a two-domain twin's true intensity.
+
+    The twinned error-free intensity is ``J = (1 - a) J1 + a J2``, the domains
+    independent given the model, ``J_i = t_i**2`` with ``t_i`` Rice about ``A_i`` at
+    variance ``S_i``. Its mean ``m`` and variance ``v`` are matched to a single Rice of
+    the reflection's own parity (that of domain 1): mean ``A'**2 + S'``, variance
+    ``k (S'**2 + 2 A'**2 S')`` with ``k = 2`` centric, 1 acentric. Exact at ``a = 0`` and
+    as ``S_i -> 0``; checked against the 2-D integral in
+    ``tests/unit/refinement/test_ml_intensity_twin.py``.
+
+    Parameters
+    ----------
+    A1, A2 : torch.Tensor
+        ``(N,)`` centres of the two domains, ``alpha |F_calc|`` at ``h`` and at ``T h``.
+    S1, S2 : torch.Tensor
+        ``(N,)`` complex variances ``epsilon * beta_model`` at ``h`` and at ``T h``.
+    centric1, centric2 : torch.Tensor
+        ``(N,)`` bool parities of ``h`` and ``T h``; they differ when the twin law maps a
+        centric zone onto an acentric one.
+    twin_fraction : float
+        ``a`` in ``[0, 0.5]``.
+
+    Returns
+    -------
+    A, S : torch.Tensor
+        ``(N,)`` centre and variance to pass to
+        :func:`ml_intensity_nll_per_refl` with ``centric1``.
+    """
+    a = float(twin_fraction)
+    I1, I2 = A1 * A1, A2 * A2
+    m1, m2 = I1 + S1, I2 + S2
+    v1 = torch.where(centric1, 2.0, 1.0) * S1 * (S1 + 2.0 * I1)
+    v2 = torch.where(centric2, 2.0, 1.0) * S2 * (S2 + 2.0 * I2)
+    k = torch.where(centric1, 2.0, 1.0).to(A1.dtype)
+    m = (1.0 - a) * m1 + a * m2
+    v = (1.0 - a) ** 2 * v1 + a**2 * v2
+    # m**2 - v/k expanded so that no term cancels: domain 1 shares the target parity and
+    # contributes exactly I1**2; the mate contributes m2**2 - v2/k, which is I2**2 for a
+    # matching parity and the closed forms below otherwise. The direct difference loses
+    # I**2 against S**2 in float32 for every weak reflection.
+    t2 = torch.where(
+        centric1 == centric2,
+        I2 * I2,
+        torch.where(
+            centric1,
+            I2 * I2 + I2 * S2 + 0.5 * S2 * S2,
+            I2 * I2 - 2.0 * I2 * S2 - S2 * S2,
+        ),
+    )
+    D = (1.0 - a) ** 2 * I1 * I1 + a**2 * t2 + 2.0 * a * (1.0 - a) * m1 * m2
+    # The floor keeps A' = D**0.25 differentiable; below it the match is the Wilson
+    # limit (A' -> 0, S' -> m), reached only for reflections ~1e-6 of their own mean.
+    root = torch.sqrt(torch.clamp(D, min=(1e-6 * m.detach()) ** 2))
+    return torch.sqrt(root), v / (k * (m + root))

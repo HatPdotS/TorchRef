@@ -1,10 +1,11 @@
-"""Twin-law parsing, the twin-mate index, the twin mixture and free-set leakage.
+"""Twin-law parsing, the twin-mate index, the twin mixture and free-set closure.
 
 Pinned: the law parser returns the integer matrix and rejects non-lattice and
 non-involutory operators; on a real hexagonal reflection list (6JZA, P6_2, law k,h,-l)
 every found mate is the canonical image of ``T h`` and the mate of the mate is the
 reflection itself; the mixture is exact at ``a = 0``, the identity on self-mapped
-reflections and differentiable through both terms; twin-aware free flags do not leak.
+reflections and differentiable through both terms; a closed free set holds both members of every pair
+and keeps every reflection that was free.
 """
 
 import pytest
@@ -12,8 +13,8 @@ import torch
 
 from torchref.base.reciprocal.twinning import (
     build_twin_index,
+    close_free_set,
     parse_twin_law,
-    twin_free_leakage,
     twin_mix,
 )
 
@@ -106,14 +107,13 @@ def test_twin_mix_gradcheck():
     assert torch.autograd.gradcheck(lambda x, f: twin_mix(x, index, f), (I, a))
 
 
-def test_twin_free_leakage(p62_data):
+def test_close_free_set(p62_data):
     ti = build_twin_index(p62_data.hkl, parse_twin_law("k,h,-l"), p62_data.spacegroup)
-    n = len(ti.index)
     g = torch.Generator().manual_seed(3)
-    free = (torch.rand(n, generator=g) < 0.1).to(ti.found.device)
-    frac, n_free = twin_free_leakage(free, ti.index, ti.found)
-    assert n_free > 0 and frac > 0.8
+    free = (torch.rand(len(ti.index), generator=g) < 0.1).to(ti.found.device)
+    split = free & ti.found & ~free[ti.index]
+    assert split.float().mean() > 0.05
 
-    aware = free | (free[ti.index] & ti.found)
-    frac_aware, _ = twin_free_leakage(aware, ti.index, ti.found)
-    assert frac_aware == 0.0
+    closed = close_free_set(free, ti.index, ti.found)
+    assert bool((closed | ~free).all())
+    assert not bool((closed & ti.found & ~closed[ti.index]).any())
