@@ -122,6 +122,20 @@ already refined against that set carries memory of them into R-free; when that m
 choose twin-aware flags before refining instead. ``--keep-free-set`` keeps the input
 set as it is.
 
+Comparing R-factors
+-------------------
+
+The R-factors of a twinned refinement are computed against the twinned prediction. For
+a twinned crystal they are far lower than the untwinned R-factors of the same model, and
+for any ``a > 0`` the mixture averages the two domains' model errors, so even a crystal
+that is not twinned reports a lower R. The twinned R of one refinement against the
+untwinned R of another therefore says nothing about which model is better. To compare
+models, score both with the same twin-aware program and the same free set (for example
+REFMAC with ``TWIN``). Scored that way on the AlphaFold-start benchmark, models refined
+with ``ml_i_twin`` and with untwinned ``ml`` were equally good, also on the twinned
+crystals: what twin refinement gives is correct statistics, R-factors and maps for
+twinned data, not a better model.
+
 ``torchref.uniform-rfree --twin-law`` gives every twin pair of a new set one flag,
 keeping the free fraction, and closes an inherited set.
 ``ReflectionData.generate_rfree_flags(twin_law=...)`` draws twin mates as one group,
