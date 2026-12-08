@@ -580,6 +580,7 @@ UNCOVERED: Dict[str, str] = {
     "MLXrayTarget": "needs model + data + scaler",
     "MLNoAlphaXrayTarget": "needs model + data + scaler",
     "MLFullXrayTarget": "needs model + data + scaler",
+    "MLIntensityXrayTarget": "needs model + data + scaler with intensities",
     "NLLBetaXrayTarget": "needs model + data + scaler",
 }
 

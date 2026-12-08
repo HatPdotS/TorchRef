@@ -48,6 +48,7 @@ from .similarity import CoordinateSimilarityTarget
 from .xray import (
     LeastSquaresXrayTarget,
     MLFullXrayTarget,
+    MLIntensityXrayTarget,
     MLNoAlphaXrayTarget,
     MLXrayTarget,
     NLLBetaXrayTarget,
@@ -74,6 +75,7 @@ __all__ = [
     "MLXrayTarget",
     "MLNoAlphaXrayTarget",
     "MLFullXrayTarget",
+    "MLIntensityXrayTarget",
     "LeastSquaresXrayTarget",
     "UnitWeightK1XrayTarget",
     "create_xray_target",
