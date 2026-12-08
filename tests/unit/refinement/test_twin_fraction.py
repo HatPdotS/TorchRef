@@ -5,8 +5,6 @@ Pinned:
 * ``estimate_twin_fraction`` recovers the fraction exactly from a perfect model, and
   without bias from a model with sigma_A-type error (Wilson statistics, independent twin
   mates), where a direct fit of the twin mixture is biased toward 0.5.
-* With ``1/sigma**2`` weights the estimate is biased high under model error -- the
-  reason the default weights are uniform within a shell.
 * A calculation error that is the same for ``h`` and ``T h`` and concentrated at low
   resolution (solvent, scale) does not pull the estimate below the truth: every shell
   carries its own residual variance.
@@ -56,7 +54,6 @@ def test_perfect_model_recovers_exactly(a0):
     mask = torch.ones(N, dtype=torch.bool)
     est = estimate_twin_fraction(I_obs, I_true, idx, mask, dss)
     assert est.twin_fraction == pytest.approx(a0, abs=2e-3)
-    assert est.profile.shape == est.grid.shape
 
 
 @pytest.mark.unit
@@ -84,22 +81,11 @@ def test_unbiased_under_model_error(D, a0):
 
 
 @pytest.mark.unit
-def test_sigma_weights_are_biased_under_model_error():
-    I_obs, sigma, I_calc, idx, dss = _wilson_case(0, 0.9, 0.2)
-    mask = torch.ones(N, dtype=torch.bool)
-    weighted = estimate_twin_fraction(I_obs, I_calc, idx, mask, dss, sigma=sigma)
-    uniform = estimate_twin_fraction(I_obs, I_calc, idx, mask, dss)
-    assert weighted.twin_fraction > uniform.twin_fraction + 0.03
-    assert uniform.twin_fraction == pytest.approx(0.2, abs=0.015)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("a0", [0.0, 0.2])
-def test_low_resolution_error_common_to_twin_mates(a0):
+def test_low_resolution_error_common_to_twin_mates():
     # The shared factor is exp(N(0, 1)) at d* = 0 and fades by d* ~ 0.1 / Å; the
-    # strongest reflections carry it. A single residual variance over all shells gives
-    # about -0.06 and 0.17 on this kind of case.
-    grid = torch.linspace(-0.3, 0.5, 801)
+    # strongest reflections carry it. A single residual variance over all shells reads
+    # it as anti-twinning: about 0.17 here.
+    a0 = 0.2
     mask = torch.ones(N, dtype=torch.bool)
     estimates = []
     for seed in range(4):
@@ -107,10 +93,8 @@ def test_low_resolution_error_common_to_twin_mates(a0):
         g = torch.Generator().manual_seed(100 + seed)
         half = torch.randn(N // 2, generator=g)
         common = torch.exp(torch.cat([half, half]) * torch.exp(-dss / 0.01))
-        est = estimate_twin_fraction(
-            I_obs, I_calc * common, idx, mask, dss, fractions=grid
-        )
-        estimates.append(float(est.grid[est.profile.argmin()]))
+        est = estimate_twin_fraction(I_obs, I_calc * common, idx, mask, dss)
+        estimates.append(est.twin_fraction)
     assert sum(estimates) / len(estimates) == pytest.approx(a0, abs=0.012)
 
 

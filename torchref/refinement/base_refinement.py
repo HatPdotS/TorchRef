@@ -593,32 +593,17 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
 
     def _install_twin(self, twin_law, twin_fraction, close_free) -> None:
         """Twin the scaler, mask unmatched reflections and close the free set."""
-        from torchref.base.reciprocal.twinning import close_free_set
-        from torchref.scaling.twin import TwinScaler
+        from torchref.scaling.twin import TwinScaler, prepare_twinned_data
 
         if not isinstance(self.scaler, TwinScaler):
             TwinScaler.convert(self.scaler)
         index = self.scaler.set_twin(twin_law, twin_fraction)
-        data = self.reflection_data
-        data.masks["twin_mate"] = index.found
-        n_moved = 0
-        if close_free and data.rfree_flags is not None:
-            flags = data.rfree_flags
-            free = flags == 0
-            moved = close_free_set(free, index.index, index.found) & ~free & (flags == 1)
-            n_moved = int(moved.sum())
-            data.rfree_flags = torch.where(moved, torch.zeros_like(flags), flags)
-        self._twin = {
-            "law": twin_law,
-            "fraction": float(twin_fraction),
-            "refine": False,
-            "estimate": None,
-        }
+        n_moved = prepare_twinned_data(self.reflection_data, index, close_free)
+        self._twin = {"law": twin_law, "fraction": float(twin_fraction), "refine": False}
         log.info(
             f"Twin law {twin_law}: mate measured for {int(index.found.sum())}/"
-            f"{len(index.found)} reflections, {int(index.self_mapped.sum())} self-mapped; "
-            f"twin fraction {twin_fraction:.4f}; {n_moved} work reflections moved to the "
-            "free set to keep twin mates together"
+            f"{len(index.found)} reflections; twin fraction {twin_fraction:.4f}; "
+            f"{n_moved} work reflections moved to the free set"
         )
 
     @property
@@ -639,7 +624,7 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
         Returns
         -------
         TwinFractionEstimate
-            The estimate; also logged and kept for :meth:`collect_metrics`.
+            The estimate, also logged; the fraction is applied to the scaler.
         """
         from torchref.refinement.model_error_estimation.twin_fraction import (
             estimate_twin_fraction,
@@ -659,17 +644,10 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
             est = estimate_twin_fraction(I_obs, I_calc, self.scaler.twin_index, mask, dss)
         self.scaler.set_twin_fraction(est.twin_fraction)
         twin["fraction"] = est.twin_fraction
-        twin["estimate"] = est
         log.info(
             f"Twin fraction estimate: {est.twin_fraction:.4f} +- {est.stderr:.4f} "
             f"({est.n_reflections} work reflections)"
         )
-        if est.alternative_setting:
-            log.warning(
-                "Twin fraction: the data fit the twin law's other indexing setting far "
-                "better (fraction near 1). Reindex the reflections with the twin law and "
-                "refine again; the fraction reported here is meaningless."
-            )
         return est
 
     # ------------------------------------------------------------------

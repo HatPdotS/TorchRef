@@ -97,14 +97,10 @@ gets its own slope, intercept and residual variance, profiled out in closed form
 the weights are uniform within a shell. ``torchref.difference-refine`` pools the dark
 and light datasets.
 
-Two diagnostics come with the estimate:
-
-* ``alternative_setting`` is set (and logged as a warning) when the data fit ``1 - a``
-  far better than ``a``. The data are then indexed in the other setting of the twin
-  law relative to the model. Reindex the reflections with the twin law; the reported
-  fraction is meaningless.
-* ``shell_fractions`` gives the estimate per shell. A steady rise with resolution means
-  the true intensities of twin mates are correlated (NCS close to the twin axis).
+When the data fit ``1 - a`` far better than ``a`` the estimate sets
+``alternative_setting`` and logs a warning: the data are indexed in the other setting of
+the twin law relative to the model. Reindex the reflections with the twin law; the
+reported fraction is meaningless.
 
 Free reflections and twinning
 -----------------------------

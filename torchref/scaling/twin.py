@@ -15,7 +15,8 @@ twinned ML rows and the twin-fraction estimator need.
 
 :meth:`_TwinMixin.convert` changes a scaler's class in place rather than copying it:
 targets and loss states already hold the scaler object, and converting it keeps all of
-them pointing at the twinned one.
+them pointing at the twinned one. :func:`prepare_twinned_data` makes the matching change
+to the data: it masks reflections whose mate is unmeasured and closes the free set.
 """
 
 import torch
@@ -23,13 +24,15 @@ import torch
 from torchref.base.reciprocal.twinning import (
     TwinIndex,
     build_twin_index,
+    close_free_set,
     parse_twin_law,
+    twin_mix,
 )
 
 from .collection_scaler import CollectionScaler
 from .scaler import Scaler
 
-__all__ = ["TwinScaler", "CollectionTwinScaler"]
+__all__ = ["TwinScaler", "CollectionTwinScaler", "prepare_twinned_data"]
 
 
 class _TwinMixin:
@@ -115,10 +118,9 @@ class _TwinMixin:
                 f"a twin scaler needs the full reflection list ({len(self.twin_index)} "
                 f"rows), got {F.shape[-1]}: the mixture gathers each reflection's mate"
             )
-        a = self.twin_fraction
         I = (F * F.conj()).real if F.is_complex() else F * F
         floor = self._REL_FLOOR * I.detach().mean(dim=-1, keepdim=True)
-        mixed = I + a * (I[..., self.twin_index] - I)
+        mixed = twin_mix(I, self.twin_index, self.twin_fraction)
         return F * torch.sqrt((mixed + floor) / (I + floor))
 
     def forward(self, fcalc: torch.Tensor, f_sol_override=None) -> torch.Tensor:
@@ -186,3 +188,33 @@ class CollectionTwinScaler(_TwinMixin, CollectionScaler):
             "forward_batched is not defined for a twinned collection; the two-moment row "
             "does not support twinning"
         )
+
+
+def prepare_twinned_data(data, index: TwinIndex, close_free: bool = True) -> int:
+    """Mask the reflections a twin scaler cannot predict and close the free set.
+
+    Parameters
+    ----------
+    data : ReflectionData
+        Data on the reflection list ``index`` was built for. **Mutated**: gains
+        ``masks["twin_mate"]`` (False where the mate is unmeasured) and, with
+        ``close_free``, new ``rfree_flags`` (1 work, 0 free).
+    index : TwinIndex
+        From :meth:`_TwinMixin.set_twin`.
+    close_free : bool, optional
+        Move each work reflection whose mate is free into the free set, so that no free
+        reflection is predicted from a working one. Default True.
+
+    Returns
+    -------
+    int
+        Number of work reflections moved to the free set.
+    """
+    data.masks["twin_mate"] = index.found
+    flags = data.rfree_flags
+    if not close_free or flags is None:
+        return 0
+    free = flags == 0
+    moved = close_free_set(free, index.index, index.found) & ~free & (flags == 1)
+    data.rfree_flags = torch.where(moved, torch.zeros_like(flags), flags)
+    return int(moved.sum())

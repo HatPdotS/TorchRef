@@ -49,15 +49,12 @@ class TwinIndex(NamedTuple):
         self-mapped **or** where the mate is absent, so a gather never reads a foreign
         row; gate on ``found`` before trusting the value.
     found : torch.Tensor
-        ``(N,)`` bool, the mate is on the list. True for self-mapped reflections.
-    self_mapped : torch.Tensor
-        ``(N,)`` bool, ``T h`` is symmetry-equivalent to ``h``, so twinning is the
-        identity on this reflection and it carries no information on ``a``.
+        ``(N,)`` bool, the mate is on the list. True where ``T h`` is
+        symmetry-equivalent to ``h``: twinning is the identity there.
     """
 
     index: torch.Tensor
     found: torch.Tensor
-    self_mapped: torch.Tensor
 
 
 def parse_twin_law(expr: str) -> torch.Tensor:
@@ -140,7 +137,7 @@ def build_twin_index(hkl: torch.Tensor, T: torch.Tensor, spacegroup) -> TwinInde
     Returns
     -------
     TwinIndex
-        Mate row, whether it was found, and whether the reflection is self-mapped.
+        Mate row and whether it was found.
 
     Raises
     ------
@@ -184,8 +181,7 @@ def build_twin_index(hkl: torch.Tensor, T: torch.Tensor, spacegroup) -> TwinInde
     hit = sorted_keys[pos] == mate_keys
     own = torch.arange(n, dtype=order.dtype)
     index = torch.where(hit, order[pos], own)
-    self_mapped = mate_keys == ref_keys
-    return TwinIndex(index.to(idt).to(device), hit.to(device), self_mapped.to(device))
+    return TwinIndex(index.to(idt).to(device), hit.to(device))
 
 
 def twin_mix(
@@ -213,14 +209,7 @@ def twin_mix(
         Same shape as ``intensity``. Differentiable in ``intensity`` through both the
         ``h`` and the ``T h`` term.
     """
-    if not torch.is_tensor(twin_fraction):
-        if twin_fraction == 0.0:
-            return intensity
-        twin_fraction = torch.as_tensor(
-            twin_fraction, dtype=intensity.dtype, device=intensity.device
-        )
-    a = twin_fraction.to(intensity.dtype)
-    return intensity + a * (intensity[..., twin_index] - intensity)
+    return intensity + twin_fraction * (intensity[..., twin_index] - intensity)
 
 
 def close_free_set(

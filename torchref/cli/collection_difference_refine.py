@@ -140,7 +140,11 @@ def setup_dataset_collection(sf_dark, sf_light, d_min, device, column_names_dark
 
 
 def setup_scaler(
-    dataset_collection, model_collection, device, twin_law=None, twin_fraction=0.0,
+    dataset_collection,
+    model_collection,
+    device,
+    twin_law=None,
+    twin_fraction=0.0,
     close_free_set=True,
 ):
     """Create a CollectionScaler with per-component solvent models.
@@ -160,24 +164,17 @@ def setup_scaler(
         device=device,
     )
     if twin_law is not None:
-        import torch
-
-        from torchref.base.reciprocal.twinning import close_free_set as close
-        from torchref.scaling.twin import CollectionTwinScaler
+        from torchref.scaling.twin import CollectionTwinScaler, prepare_twinned_data
 
         index = CollectionTwinScaler.convert(scaler).set_twin(twin_law, twin_fraction)
         for key in dataset_collection.keys():
-            data = dataset_collection[key]
-            data.masks["twin_mate"] = index.found
-            flags = data.rfree_flags
-            if close_free_set and flags is not None:
-                free = flags == 0
-                moved = close(free, index.index, index.found) & ~free & (flags == 1)
-                data.rfree_flags = torch.where(moved, torch.zeros_like(flags), flags)
-                log.info(f"  {key}: {int(moved.sum())} work reflections moved to the free set")
+            n_moved = prepare_twinned_data(
+                dataset_collection[key], index, close_free_set
+            )
+            log.info(f"  {key}: {n_moved} work reflections moved to the free set")
         log.info(
             f"Twin law {twin_law}: mate measured for {int(index.found.sum())}/"
-            f"{len(index.found)} reflections, {int(index.self_mapped.sum())} self-mapped"
+            f"{len(index.found)} reflections"
         )
     scaler.initialize()
     scaler.screen_solvent_params_joint()
@@ -204,28 +201,27 @@ def estimate_twin_fraction(dataset_collection, model_collection, scaler):
     dc, mc = dataset_collection, model_collection
     keys = list(dc.keys())
     with torch.no_grad():
-        I_calc = torch.stack([
-            scaler.untwinned_mixed(dc[k].structure_factors(mc[k], recalc=True),
-                                   mc[k].fractions).abs() ** 2
-            for k in keys
-        ])
+        I_calc = torch.stack(
+            [
+                scaler.untwinned_mixed(
+                    dc[k].structure_factors(mc[k], recalc=True), mc[k].fractions
+                ).abs()
+                ** 2
+                for k in keys
+            ]
+        )
         has_I = all(dc[k].I is not None for k in keys)
         I_obs = dc.stack_I_obs(keys) if has_I else dc.stack_F_obs(keys) ** 2
         I_obs = I_obs.to(I_calc.dtype)
         mask = dc.stack_masks(keys, use_set="work") & scaler.twin_found
         mask &= torch.isfinite(I_obs)
-        est = estimate(I_obs, I_calc, scaler.twin_index, mask, common_geom(dc[keys[0]])[1])
+        dss = common_geom(dc[keys[0]])[1]
+        est = estimate(I_obs, I_calc, scaler.twin_index, mask, dss)
     scaler.set_twin_fraction(est.twin_fraction)
     log.info(
         f"  Twin fraction (pooled work-set intensities): {est.twin_fraction:.4f} "
         f"+- {est.stderr:.4f}"
     )
-    if est.alternative_setting:
-        log.warning(
-            "Twin fraction: the data fit the twin law's other indexing setting far "
-            "better. Reindex the reflections with the twin law; the fraction is "
-            "meaningless here."
-        )
     return est
 
 
@@ -1276,8 +1272,11 @@ Examples:
         args, args.difference_target != "difference_sd" and not args.two_moment
     )
     if twin_err:
-        print(f"Error: {twin_err} Use --difference-target difference or difference_i, "
-              "without --two-moment.", file=sys.stderr)
+        print(
+            f"Error: {twin_err} Use --difference-target difference or difference_i, "
+            "without --two-moment.",
+            file=sys.stderr,
+        )
         return 1
 
     import torch
@@ -1436,7 +1435,11 @@ Examples:
     log.info("Setting up joint scaler...")
 
     scaler = setup_scaler(
-        dc, mc, device, twin_law=args.twin_law, twin_fraction=args.twin_fraction,
+        dc,
+        mc,
+        device,
+        twin_law=args.twin_law,
+        twin_fraction=args.twin_fraction,
         close_free_set=not args.keep_free_set,
     )
     if args.refine_twin_fraction:

@@ -13,7 +13,7 @@ Unreleased
 - Faster VDW pair-list builds for models with many alternates or with atoms spread over the cell: the search skips symmetry images out of reach of the model and pairs between different altlocs
 - Twin refinement for two-domain (pseudo-)merohedral twins, owned by the scaler (``TwinScaler``, ``CollectionTwinScaler``): ``--twin-law``, ``--twin-fraction``, ``--refine-twin-fraction`` in ``torchref.refine`` and ``torchref.difference-refine``, or ``Refinement(twin_law=...)``. Every loss, R-factor and scale fit sees the twinned prediction; the Gaussian and least-squares rows need nothing more, and the new ``ml_i_twin`` row (and the collection ``ml_twin`` channel) moment-match the two domains' Rice densities. A law starting with ``-`` is accepted as given
 - Under a twin law the free set is closed by default (a work reflection whose mate is free becomes free; ``--keep-free-set`` keeps the input set), and ``torchref.uniform-rfree --twin-law`` and ``ReflectionData.generate_rfree_flags(twin_law=...)`` draw twin mates into one set
-- The twin fraction is estimated from absolute intensities with a per-shell slope, intercept and residual variance (``estimate_twin_fraction``), not refined against the difference target, which biased it toward 0.5 under model error. Data indexed in the twin law's other setting are flagged with a warning instead of being reported as a fraction of 0.5
+- The twin fraction is estimated from absolute intensities with a per-shell slope, intercept and residual variance (``estimate_twin_fraction``) rather than through an X-ray target, which would bias it toward 0.5 under model error. Data indexed in the twin law's other setting are flagged with a warning instead of being reported as a fraction of 0.5
 
 
 Version 0.8.1

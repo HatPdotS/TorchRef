@@ -2,8 +2,8 @@
 
 Pinned: the law parser returns the integer matrix and rejects non-lattice and
 non-involutory operators; on a real hexagonal reflection list (6JZA, P6_2, law k,h,-l)
-every found mate is the canonical image of ``T h`` and the mate of the mate is the
-reflection itself; the mixture is exact at ``a = 0``, the identity on self-mapped
+every found mate is the canonical image of ``T h``, the mate of the mate is the
+reflection itself and a missing mate points at the reflection's own row; the mixture is exact at ``a = 0``, the identity on self-mapped
 reflections and differentiable through both terms; a closed free set holds both members of every pair
 and keeps every reflection that was free.
 """
@@ -75,8 +75,6 @@ def test_twin_index_maps_to_the_canonical_mate(p62_data):
     both = found & found[idx]
     assert torch.equal(idx[idx][both], torch.arange(len(hkl))[both])
 
-    own = idx == torch.arange(len(hkl))
-    assert torch.equal(ti.self_mapped.cpu(), own & found)
     assert torch.equal(idx[~found], torch.arange(len(hkl))[~found])
 
 
@@ -92,9 +90,11 @@ def test_twin_index_rejects_unreduced_lists(p62_data):
 def test_twin_mix_exact_at_zero_and_identity_on_self_mapped(p62_data):
     ti = build_twin_index(p62_data.hkl, parse_twin_law("k,h,-l"), p62_data.spacegroup)
     I = torch.rand(len(ti.index), device=ti.index.device) * 100.0
-    assert twin_mix(I, ti.index, 0.0) is I
+    assert torch.equal(twin_mix(I, ti.index, 0.0), I)
     mixed = twin_mix(I, ti.index, 0.3)
-    assert torch.equal(mixed[ti.self_mapped], I[ti.self_mapped])
+    own = ti.found & (ti.index == torch.arange(len(I), device=I.device))
+    assert own.any()
+    assert torch.equal(mixed[own], I[own])
     stacked = twin_mix(torch.stack([I, 2 * I]), ti.index, 0.3)
     assert torch.allclose(stacked[1], 2 * mixed)
 
