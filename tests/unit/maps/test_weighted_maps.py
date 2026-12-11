@@ -82,11 +82,15 @@ def test_map_estimates_the_likelihoods_sigma_a(fitted):
     with torch.no_grad():
         fcalc = scaler(data.structure_factors(model, cached=False))
     standalone = sigma_a_from_data(data, fcalc.abs())
-    torch.testing.assert_close(standalone.alpha, estimate.alpha)
-    torch.testing.assert_close(standalone.beta, estimate.beta)
+    # On MPS, float32 splat summation order is not fixed, so a recomputed F_calc
+    # can tip a shell by one step of estimate_beta's 3-stage grid (~0.38% in beta).
+    torch.testing.assert_close(standalone.alpha, estimate.alpha, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(standalone.beta, estimate.beta, rtol=1e-2, atol=1e-2)
     given = weighted_map(model, data, scaler, estimate, "2mFo-DFc", False)
     estimated = weighted_map(model, data, scaler, None, "2mFo-DFc", False)
-    torch.testing.assert_close(estimated, given)
+    torch.testing.assert_close(
+        estimated, given, rtol=1e-3, atol=1e-3 * float(given.abs().max())
+    )
 
 
 def test_filled_free_reflections_carry_the_model_term(sample_structure_pair, fitted):

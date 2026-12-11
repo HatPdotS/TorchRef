@@ -40,7 +40,7 @@ def test_add_atoms_keeps_the_model_and_its_values(model):
     torch.testing.assert_close(
         model.occupancy().detach()[:n], occupancy, atol=1e-6, rtol=0
     )
-    torch.testing.assert_close(model.xyz().detach()[n:], WATER_XYZ)
+    torch.testing.assert_close(model.xyz().detach()[n:], WATER_XYZ.to(model.device))
     assert model.adp().detach()[n:].tolist() == pytest.approx([25.0, 25.0])
     assert model.occupancy().detach()[n:].tolist() == pytest.approx(
         [1.0, 1.0], abs=1e-5
@@ -106,7 +106,11 @@ def test_structure_factors_follow_the_atom_set(model, sample_structure_pair):
         data.structure_factors(model)
         expected = data.structure_factors(model.select(f"not ({gone})"), cached=False)
         model.remove_atoms(gone)
-        torch.testing.assert_close(data.structure_factors(model), expected)
+        got = data.structure_factors(model)
+    # Relative to the largest |F|: on MPS, float32 splat summation order is not
+    # fixed, so two fresh F_calc evaluations differ by ~1e-4 absolute on |F| ~ 1e3.
+    scale = float(expected.abs().max())
+    torch.testing.assert_close(got, expected, rtol=1e-4, atol=1e-4 * scale)
 
 
 def test_an_atom_joining_a_residue_keeps_every_value_with_its_atom(model):
@@ -250,4 +254,5 @@ def test_the_solvent_mask_follows_the_atom_set(model, sample_structure_pair):
         assert scaler.solvent.mask_is_current()
         scaler.update_solvent()
         by_hand = scaler(data.structure_factors(model, cached=False))
-    torch.testing.assert_close(keyed, by_hand)
+    scale = float(by_hand.abs().max())
+    torch.testing.assert_close(keyed, by_hand, rtol=1e-4, atol=1e-4 * scale)
