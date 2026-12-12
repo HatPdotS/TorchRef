@@ -27,6 +27,8 @@ import torch
 from torchref.config import get_compile_targets
 from torchref.utils.backends import TorchRefDegradationWarning
 
+from ._marginal import try_fused_marginal_nll
+
 LOG_2PI = math.log(2.0 * math.pi)
 
 # Gauss-Legendre nodes and window half-width in Laplace widths. Against a float64
@@ -171,6 +173,18 @@ def acentric_nll(F_obs, sigma, Fc, Sigma, n_quad=None, n_sigma=None, li0=None):
     n_quad = N_QUAD if n_quad is None else n_quad
     n_sigma = N_SIGMA if n_sigma is None else n_sigma
     if li0 is None:
+        fused = try_fused_marginal_nll(
+            F_obs,
+            sigma,
+            Fc,
+            Sigma,
+            obs_power=1,
+            centric=False,
+            n_quad=n_quad,
+            n_sigma=n_sigma,
+        )
+        if fused is not None:
+            return fused
         # dtype-ok: selects the reference log-Bessel for float64, not an allocation
         li0 = log_i0_exact if F_obs.dtype is torch.float64 else log_i0
 
@@ -295,8 +309,22 @@ def centric_nll(F_obs, sigma, Fc, Sigma):
 
     ``torch.special.log_ndtr`` is required, not ``log(ndtr(.))``: the ``s = -1``
     branch drives the argument deep negative and the naive form underflows to
-    ``-inf``.
+    ``-inf``. On MPS, where ``log_ndtr`` falls back to CPU, float32 calls route
+    through the unified Metal quadrature kernel instead.
     """
+    fused = try_fused_marginal_nll(
+        F_obs,
+        sigma,
+        Fc,
+        Sigma,
+        obs_power=1,
+        centric=True,
+        n_quad=N_QUAD,
+        n_sigma=N_SIGMA,
+        mps_only=True,
+    )
+    if fused is not None:
+        return fused
     var = Sigma + sigma**2
     sw2 = 1.0 / (1.0 / Sigma + 1.0 / sigma**2)
     sw = torch.sqrt(sw2)
@@ -372,7 +400,7 @@ def ml_full_nll_per_refl(
 
     out = torch.zeros_like(F_obs)
     if ia.numel():
-        out = out.index_copy(
+        out = out.scatter(
             0,
             ia,
             acentric_nll(
@@ -386,7 +414,7 @@ def ml_full_nll_per_refl(
             ),
         )
     if ic.numel():
-        out = out.index_copy(
+        out = out.scatter(
             0,
             ic,
             centric_nll(

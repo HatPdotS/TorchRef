@@ -27,6 +27,7 @@ import math
 
 import torch
 
+from ._marginal import try_fused_marginal_nll
 from .xray_ml_full import N_QUAD, N_SIGMA, _gl_nodes, parity_indices
 
 __all__ = [
@@ -248,6 +249,18 @@ def _intensity_nll(I_obs, sigma, Fc, Sigma, centric: bool, n_quad, n_sigma, li0e
     n_quad = N_QUAD if n_quad is None else n_quad
     n_sigma = N_SIGMA if n_sigma is None else n_sigma
     if li0e is None:
+        fused = try_fused_marginal_nll(
+            I_obs,
+            sigma,
+            Fc,
+            Sigma,
+            obs_power=2,
+            centric=centric,
+            n_quad=n_quad,
+            n_sigma=n_sigma,
+        )
+        if fused is not None:
+            return fused
         # dtype-ok: selects the reference log-Bessel for float64, not an allocation
         li0e = log_i0e_exact if I_obs.dtype is torch.float64 else log_i0e
     inv_S = 1.0 / Sigma
@@ -397,7 +410,7 @@ def ml_intensity_nll_per_refl(
     out = torch.zeros_like(I_obs)
     for sel, centric in ((ia, False), (ic, True)):
         if sel.numel():
-            out = out.index_copy(
+            out = out.scatter(
                 0,
                 sel,
                 _intensity_nll(
