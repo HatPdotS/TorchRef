@@ -10,6 +10,7 @@ bulk-solvent term (k_sol, ss_half/n_exp falloff). ``DatasetScaler`` independentl
 relative observed-data corrections; ``WilsonNormaliser`` supplies E values.
 """
 
+from torchref.scaling.babinet_scaler import BabinetScaler
 from torchref.scaling.collection_scaler import CollectionScaler
 from torchref.scaling.dataset_scaler import DatasetScaler
 from torchref.scaling.scaler import Scaler
@@ -18,6 +19,7 @@ from torchref.scaling.solvent import SolventModel
 from torchref.scaling.wilson import WilsonNormaliser
 
 __all__ = [
+    "BabinetScaler",
     "Scaler",
     "DatasetScaler",
     "ScalerBase",
