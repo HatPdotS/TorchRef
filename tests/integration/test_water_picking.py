@@ -104,7 +104,9 @@ def test_the_free_reflections_do_not_reach_the_picks(stripped, sample_structure_
         altered.F[altered.free.mask] *= 1.5
     again = protein.pick_waters(altered, scaler=scaler, sigma_a=estimate)
     assert len(picks.xyz) > 50
-    torch.testing.assert_close(again.xyz, picks.xyz)
+    # On MPS, float32 splat summation order is not fixed, which can shift a
+    # sub-voxel quadratic peak by ~1e-5 A between two fresh F_calc evaluations.
+    torch.testing.assert_close(again.xyz, picks.xyz, atol=1e-4, rtol=1e-4)
 
 
 @pytest.mark.integration
