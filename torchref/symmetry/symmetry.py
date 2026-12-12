@@ -22,11 +22,13 @@ Every expansion returns operations on the *leading* axis -- ``(n_ops, ...)``.
 
 from __future__ import annotations
 
+from itertools import product
 import math
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from torchref.config import get_float_dtype, get_int_dtype
@@ -44,6 +46,55 @@ _TRANSLATION_DENOMINATOR = 24
 # reflection. Miller indices are small and translations are k/24, so the true values
 # are either integral or off by at least 1/24 -- far outside float32 noise.
 _PHASE_TOL = 1e-6
+
+
+@dataclass(frozen=True)
+class OriginShifts:
+    """Translational part of a space group's Euclidean normalizer, modulo the lattice.
+
+    Every shift ``t = discrete[i] + sum_j alpha_j * continuous[j]`` leaves the
+    space group invariant (``(I - R) t`` lies in ``Z^3 + centring`` for every
+    operation ``R``), so shifting a crystal structure by ``t`` only multiplies
+    each structure factor ``F(h)`` by a phase ``exp(2 pi i h.t)`` and leaves
+    all reflection amplitudes unchanged.
+
+    Attributes
+    ----------
+    discrete : torch.Tensor
+        Fractional coset representatives of shape ``(n_discrete, 3)`` modulo
+        lattice, centring translations, and continuous polar shifts; the first
+        row is always ``(0, 0, 0)``.
+    continuous : torch.Tensor
+        Unit fractional basis vectors of shape ``(n_continuous, 3)`` spanning
+        the free (polar) origin-shift subspace, where ``n_continuous`` is 0
+        (fixed origin, e.g. ``P 21 21 21``), 1 (polar axis, e.g. ``P 21``),
+        2 (mirror plane, e.g. ``P m``), or 3 (``P 1``).
+    """
+
+    discrete: torch.Tensor
+    continuous: torch.Tensor
+
+
+def _rref_float64(matrix: np.ndarray, tol: float = 1e-7) -> tuple[np.ndarray, list[int]]:
+    """Reduced row echelon form of a small float64 matrix, returning ``(basis, pivots)``."""
+    m = matrix.astype(np.float64, copy=True)
+    rows, cols = m.shape
+    pivots: list[int] = []
+    r = 0
+    for c in range(cols):
+        if r >= rows:
+            break
+        piv = r + int(np.argmax(np.abs(m[r:, c])))
+        if abs(m[piv, c]) < tol:
+            continue
+        m[[r, piv]] = m[[piv, r]]
+        m[r] = m[r] / m[r, c]
+        for i in range(rows):
+            if i != r:
+                m[i] -= m[i, c] * m[r]
+        pivots.append(c)
+        r += 1
+    return m[: len(pivots)], pivots
 
 
 def is_fft_friendly(n: int) -> bool:
@@ -448,6 +499,206 @@ class Symmetry(DeviceMixin):
         return eps.to(hkl.device)
 
     # =========================================================================
+    # Lattice centring, polar axes, origin shifts and Cartesian operators
+    # =========================================================================
+
+    def centring_vectors(self) -> torch.Tensor:
+        """Fractional lattice-centring translations (identity-rotation ops), mod 1.
+
+        Includes ``(0, 0, 0)``. Cached on the instance.
+
+        Returns
+        -------
+        torch.Tensor
+            Unique fractional translations of shape ``(n_centring, 3)`` in
+            ``[0, 1)``, on this group's device and dtype.
+        """
+        cached = self._cache.get("centring_vectors")
+        if cached is not None:
+            return cached
+
+        # Small 3x3 integer-derived arithmetic runs on CPU float64 for exact
+        # rounding and MPS compatibility, then moves to this group's device/dtype.
+        rot = self.matrices.detach().cpu().numpy().astype(np.float64)
+        tran = self.translations.detach().cpu().numpy().astype(np.float64)
+        ident = np.all(np.abs(rot - np.eye(3)) < _PHASE_TOL, axis=(1, 2))
+        cen = np.mod(tran[ident], 1.0)
+        cen[np.abs(cen - 1.0) < _PHASE_TOL] = 0.0
+        cen[np.abs(cen) < _PHASE_TOL] = 0.0
+        uniq = np.unique(np.round(cen, 6), axis=0)
+        if len(uniq) == 0:
+            uniq = np.zeros((1, 3), dtype=np.float64)
+        result = torch.tensor(uniq, dtype=self.dtype, device=self.device)
+        self._cache["centring_vectors"] = result
+        return result
+
+    def allowed_origin_shifts(self) -> OriginShifts:
+        """Translational Euclidean normalizer modulo lattice and centring.
+
+        Derives both the continuous polar subspace (solutions of
+        ``(I - R) v = 0`` for all operations ``R``) and the discrete coset
+        representatives (``(I - R) t in Z^3 + centring`` on the 1/24 grid,
+        which covers every crystallographic space-group setting). Cached.
+
+        Returns
+        -------
+        OriginShifts
+            ``discrete`` of shape ``(n_discrete, 3)`` and ``continuous`` of
+            shape ``(n_continuous, 3)`` in fractional coordinates, on this
+            group's device and dtype.
+        """
+        cached = self._cache.get("allowed_origin_shifts")
+        if cached is not None:
+            return cached
+
+        rot = self.matrices.detach().cpu().numpy().astype(np.float64)
+        ru = np.unique(np.round(rot, 6), axis=0)
+        cen = self.centring_vectors().detach().cpu().numpy().astype(np.float64)
+
+        eye = np.eye(3, dtype=np.float64)
+        stacked = np.concatenate([eye - r for r in ru], axis=0)
+        _, sv, vt = np.linalg.svd(stacked)
+        null = vt[np.sum(sv > 1e-8) :]
+        dim_cont = len(null)
+
+        if dim_cont == 3:
+            shifts = OriginShifts(
+                discrete=torch.zeros((1, 3), dtype=self.dtype, device=self.device),
+                continuous=torch.eye(3, dtype=self.dtype, device=self.device),
+            )
+            self._cache["allowed_origin_shifts"] = shifts
+            return shifts
+
+        if dim_cont > 0:
+            basis, pivots = _rref_float64(null)
+            # Snap rational entries from SVD noise when the basis is integral
+            # (true for every crystallographic space group).
+            if np.allclose(basis, np.round(basis), atol=1e-5):
+                basis = np.round(basis)
+            cont_np = basis / np.linalg.norm(basis, axis=-1, keepdims=True)
+        else:
+            basis = np.zeros((0, 3), dtype=np.float64)
+            pivots = []
+            cont_np = np.zeros((0, 3), dtype=np.float64)
+
+        grid = np.arange(_TRANSLATION_DENOMINATOR, dtype=np.float64) / _TRANSLATION_DENOMINATOR
+        axes = [([0.0] if axis in pivots else grid) for axis in range(3)]
+        candidates = np.array(list(product(*axes)), dtype=np.float64)
+
+        valid = np.ones(len(candidates), dtype=bool)
+        for r in ru:
+            img = candidates @ (eye - r).T  # (M, 3)
+            diff = img[:, None, :] - cen[None, :, :]  # (M, C, 3)
+            res = np.abs(diff - np.round(diff))
+            valid &= np.any(np.all(res < _PHASE_TOL, axis=-1), axis=-1)
+
+        reps: list[np.ndarray] = []
+        for t in candidates[valid]:
+            is_dup = False
+            for u in reps:
+                diff = (t - u)[None, :] - cen  # (C, 3)
+                if dim_cont > 0:
+                    diff = diff - diff[:, pivots] @ basis
+                res = np.abs(diff - np.round(diff))
+                if np.any(np.all(res < _PHASE_TOL, axis=-1)):
+                    is_dup = True
+                    break
+            if not is_dup:
+                reps.append(t)
+
+        disc_np = np.array(reps, dtype=np.float64) if reps else np.zeros((1, 3), dtype=np.float64)
+        shifts = OriginShifts(
+            discrete=torch.tensor(disc_np, dtype=self.dtype, device=self.device),
+            continuous=torch.tensor(cont_np, dtype=self.dtype, device=self.device),
+        )
+        self._cache["allowed_origin_shifts"] = shifts
+        return shifts
+
+    def polar_axes(self) -> torch.Tensor:
+        """Unit fractional basis vectors of the continuous origin-shift subspace.
+
+        Shorthand for ``self.allowed_origin_shifts().continuous``. Empty
+        ``(0, 3)`` tensor for non-polar groups (e.g. ``P 21 21 21``),
+        ``(1, 3)`` for polar groups (e.g. ``[[0, 1, 0]]`` for ``P 21``,
+        ``[[1, 1, 1]] / sqrt(3)`` for ``R 3:R``), ``(2, 3)`` for mirror groups,
+        and ``(3, 3)`` for ``P 1``.
+
+        Returns
+        -------
+        torch.Tensor
+            Fractional unit directions of shape ``(n_continuous, 3)``, on this
+            group's device and dtype.
+        """
+        return self.allowed_origin_shifts().continuous
+
+    def cartesian_rotations(
+        self,
+        cell: "Cell",
+        *,
+        unique: bool = True,
+        proper_only: bool = False,
+        orthogonality_tol: float = 2e-2,
+    ) -> torch.Tensor:
+        """Symmetry rotation matrices ``B R B^-1`` in Cartesian coordinates.
+
+        Deposited unit cells are occasionally rounded enough that ``B R B^-1``
+        departs from exact orthogonality by ~``1e-3``; the polar factor
+        ``U V^T`` removes that rounding while refusing genuine cell/symmetry
+        mismatches exceeding ``orthogonality_tol``.
+
+        Parameters
+        ----------
+        cell : Cell
+            Unit cell supplying the orthogonalization matrix ``B``.
+        unique : bool, default True
+            Deduplicate identical rotations (e.g. centring copies). ``False``
+            returns one matrix per operation in operation order.
+        proper_only : bool, default False
+            Keep only proper rotations (``det(R) > 0``).
+        orthogonality_tol : float, default 2e-2
+            Maximum tolerated ``max|R R^T - I|`` before polar snapping.
+
+        Returns
+        -------
+        torch.Tensor
+            Cartesian rotation matrices of shape ``(G, 3, 3)``, on this group's
+            device and dtype.
+
+        Raises
+        ------
+        ValueError
+            If any ``B R B^-1`` deviates from orthogonality by more than
+            ``orthogonality_tol`` (indicating a cell/space-group mismatch).
+        """
+        B = cell.fractional_matrix.detach().cpu().numpy().astype(np.float64)
+        B_inv = np.linalg.inv(B)
+        M = self.matrices.detach().cpu().numpy().astype(np.float64)
+        R = B @ M @ B_inv  # (n_ops, 3, 3)
+
+        eye = np.eye(3, dtype=np.float64)
+        err = float(np.max(np.abs(R @ np.swapaxes(R, -1, -2) - eye)))
+        if err >= orthogonality_tol:
+            raise ValueError(
+                f"Symmetry operator is not orthogonal in the cell's Cartesian frame "
+                f"(max |R R^T - I| = {err:.2e} >= {orthogonality_tol:.2e}); "
+                f"check cell/space-group compatibility."
+            )
+        u, _, vh = np.linalg.svd(R)
+        R = u @ vh
+
+        if proper_only:
+            R = R[np.linalg.det(R) > 0.0]
+
+        if unique:
+            dedup: list[np.ndarray] = []
+            for r in R:
+                if not any(np.max(np.abs(r - u_r)) < _PHASE_TOL for u_r in dedup):
+                    dedup.append(r)
+            R = np.stack(dedup, axis=0) if dedup else np.zeros((0, 3, 3), dtype=np.float64)
+
+        return torch.tensor(R, dtype=self.dtype, device=self.device)
+
+    # =========================================================================
     # Grid compatibility
     # =========================================================================
 
@@ -776,4 +1027,4 @@ class Symmetry(DeviceMixin):
         return f"Symmetry(n_ops={self.n_ops})"
 
 
-__all__ = ["Symmetry", "find_fft_friendly_size", "is_fft_friendly"]
+__all__ = ["OriginShifts", "Symmetry", "find_fft_friendly_size", "is_fft_friendly"]

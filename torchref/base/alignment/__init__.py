@@ -1,12 +1,25 @@
-"""Euler-angle rotation matrices, used by rigid-body refinement and the experimental
-molecular-replacement search."""
+"""Rotation parametrizations, SO(3) helpers, Kabsch alignment and rigid projection."""
 
 from .rotation import (
-    rotation_matrix_euler_zyz,
+    fit_rigid_motion,
+    kabsch,
+    project_out_rigid_motion,
+    rigid_motion_fraction,
+    rotation_angle,
+    rotation_angle_deg,
     rotation_matrix_euler_xyz,
+    rotation_matrix_euler_zyz,
+    so3_exp,
 )
 
 __all__ = [
-    "rotation_matrix_euler_zyz",
+    "fit_rigid_motion",
+    "kabsch",
+    "project_out_rigid_motion",
+    "rigid_motion_fraction",
+    "rotation_angle",
+    "rotation_angle_deg",
     "rotation_matrix_euler_xyz",
+    "rotation_matrix_euler_zyz",
+    "so3_exp",
 ]
