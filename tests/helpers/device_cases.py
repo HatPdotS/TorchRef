@@ -287,6 +287,13 @@ CASES: List[DeviceCase] = [
         tensor_free=True,
     ),
     DeviceCase(
+        "BabinetScaler_empty",
+        lambda d: __import__(
+            "torchref.scaling", fromlist=["BabinetScaler"]
+        ).BabinetScaler(device=d),
+        "BabinetScaler",
+    ),
+    DeviceCase(
         "LossState",
         lambda d: __import__(
             "torchref.refinement.loss_state", fromlist=["LossState"]

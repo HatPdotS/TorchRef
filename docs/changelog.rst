@@ -5,6 +5,7 @@ Changelog
 Unreleased
 ----------
 
+- New ``BabinetScaler`` (``torchref.scaling``): model-independent ``ScalerBase`` subclass with a multiplicative Babinet bulk-solvent term ``1 - k_sol * exp(-B_sol * (sin(theta)/lambda)^2)``
 - Batched molecular-replacement maps on CUDA (Triton): ``rotation_function_maps`` returns ``(B, n_beta, N, N)`` rotation-function maps and ``translation_function_maps`` ``(R, nx, ny, nz)`` translation-function maps per system, for many (model, data) systems in one call
 - Fixed ``Model.rotate`` and the molecular-replacement pipeline's oriented search model leaving anisotropic ADPs unrotated: ``U`` now turns with the coordinates, ``U' = R U R^T``
 - Fixed float32 accuracy loss in the fast rotation function's spherical Bessel table near the zeros of ``j_0``: it normalises on ``j_0`` or ``j_1``, whichever is larger
