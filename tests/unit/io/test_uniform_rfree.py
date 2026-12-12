@@ -398,3 +398,41 @@ def test_status_decides_where_numeric_flags_disagree(cif_sf_dir, tmp_path):
     numbered = (expected == 1) & (numbers > 0)
     written = ds[rfree.FREE_COLUMN].to_numpy()
     np.testing.assert_array_equal(written[numbered], numbers[numbered])
+
+
+TWIN_LAW = "k,h,-l"
+
+
+@pytest.fixture(scope="module")
+def hexagonal(mtz_dir):
+    """6JZA, P6_2: merohedral twin law k,h,-l."""
+    path = mtz_dir / "6JZA.mtz"
+    if not path.exists():
+        pytest.skip("6JZA.mtz not found")
+    return rs.read_mtz(str(path))
+
+
+def test_twin_law_gives_each_pair_one_flag(hexagonal):
+    keys, flags = rfree.complete_flag_table(
+        hexagonal.cell, hexagonal.spacegroup, 2.5, 20, twin_law=TWIN_LAW
+    )
+    mates = rfree.twin_mate_keys(rfree._unkey(keys), TWIN_LAW, hexagonal.spacegroup)
+    mate_flags, found = rfree._lookup(keys, flags, mates)
+    assert found.mean() > 0.95
+    np.testing.assert_array_equal(flags[found], mate_flags[found])
+    # Exact in expectation; drawn over pairs, so it scatters about twice as much as the
+    # per-shell dealing of an untwinned table.
+    assert abs((flags == 0).mean() - 0.05) < 0.012
+
+
+def test_twin_law_closes_an_inherited_set(hexagonal):
+    out, info = rfree.uniform_rfree({"x": hexagonal}, reference=hexagonal, twin_law=TWIN_LAW)
+    free_new = out["x"] == 0
+    free_old = np.asarray(rfree.read_free_set(hexagonal)["free"], bool)
+    assert info["n_closed"] > 0
+    assert bool(free_new[free_old].all())
+    keys = rfree.hkl_keys(rfree.asu_hkl(hexagonal))
+    mate_free, found = rfree._lookup(
+        keys, free_new, rfree.twin_mate_keys(rfree.asu_hkl(hexagonal), TWIN_LAW, hexagonal.spacegroup)
+    )
+    np.testing.assert_array_equal(free_new[found], mate_free[found].astype(bool))

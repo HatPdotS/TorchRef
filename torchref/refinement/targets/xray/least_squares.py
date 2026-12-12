@@ -32,6 +32,8 @@ class LeastSquaresXrayTarget(XrayTarget):
     ``_scaled_F_calc_full``.
     """
 
+    supports_twinning = True
+
     def __init__(
         self,
         data: "ReflectionData" = None,

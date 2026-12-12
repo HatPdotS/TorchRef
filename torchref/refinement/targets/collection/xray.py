@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Dict
 import torch
 
 from torchref.base.reciprocal import get_scattering_vectors
+from torchref.base.targets.xray_ml_intensity import twin_moment_match
 from torchref.base.targets.xray_likelihoods import (
     complex_var_from_beta,
     gaussian_per_refl,
@@ -92,6 +93,8 @@ class CollectionDifferenceTarget(CollectionXrayTarget):
     use_set : str, optional
         Canonical 3-way subset selector ``"work"``/``"free"``/``"val"``.
     """
+
+    supports_twinning = True
 
     name: str = "difference_xray"
 
@@ -212,6 +215,8 @@ class CollectionDifferenceSigmaDTarget(CollectionDifferenceTarget):
         ``sigma_scale`` is not used: the fit takes the reported sigmas as calibrated,
         as the likelihood itself does.
     """
+
+    supports_twinning = False
 
     name: str = "difference_sigma_d_xray"
 
@@ -496,3 +501,39 @@ class CollectionMLTarget(CollectionXrayTarget):
             out["beta_bin0"] = stat(bb[0].item(), VERBOSITY_STANDARD)
             out["beta_binN"] = stat(bb[-1].item(), VERBOSITY_STANDARD)
         return out
+
+
+class CollectionMLTwinTarget(CollectionMLTarget):
+    """The absolute ``ml`` channel for a twinned collection.
+
+    :class:`CollectionMLTarget`'s Read MLF with each reflection's two domains, Rice about
+    their own untwinned amplitudes at ``h`` and ``T h``, replaced by the one Rice with
+    the moments of the twinned intensity
+    (:func:`~torchref.base.targets.xray_ml_intensity.twin_moment_match`). ``beta`` is
+    still the shared estimate, fitted against the twinned amplitude, whose mean the
+    mixture shares. Needs a :class:`~torchref.scaling.twin.CollectionTwinScaler`.
+    """
+
+    supports_twinning = True
+
+    def _per_refl(self, ctx) -> torch.Tensor:
+        """Read MLF at the moment-matched centre and variance of every dataset."""
+        scaler, dc, mc = self._scaler, self._dataset_collection, self._model_collection
+        if not hasattr(scaler, "untwinned_mixed"):
+            raise TypeError(f"{type(self).__name__} needs a CollectionTwinScaler")
+        A = torch.stack(
+            [
+                scaler.untwinned_mixed(
+                    dc[k].structure_factors(mc[k], recalc=False), mc[k].fractions
+                ).abs()
+                for k in ctx.keys
+            ]
+        ).to(ctx.obs.dtype)
+        idx = scaler.twin_index
+        S = complex_var_from_beta(ctx.beta, ctx.epsilon).expand_as(A)
+        c = ctx.centric.expand_as(A)
+        A_t, S_t = twin_moment_match(
+            A, A[..., idx], S, S[..., idx], c, c[..., idx], scaler.twin_fraction
+        )
+        nll = rice_per_refl(ctx.obs, A_t, S_t, ctx.centric)
+        return torch.where(torch.isfinite(nll), nll, torch.full_like(nll, 1e6))

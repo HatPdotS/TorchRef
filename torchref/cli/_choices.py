@@ -18,6 +18,8 @@ XRAY_TARGET_DOCS = {
     "ml": "Read MLF, variance epsilon*beta, mean alpha*|F_calc| (default).",
     "ml_noalpha": "As 'ml' with the Luzzati mean coupling fixed at 1.",
     "ml_full": "Full-form MLF, marginalising the error-free amplitude. ~4x the cost.",
+    "ml_i": "Intensity ML: 'ml_full' on the observed intensities, skipping French-Wilson.",
+    "ml_i_twin": "'ml_i' for a two-domain twin (moment-matched); needs --twin-law.",
     "nll_beta": "Gaussian amplitude NLL on ml's model-error variance (diagnostic).",
     "nll": "Gaussian amplitude NLL on sigma_obs only; does not control overfitting.",
     "nll_i": "Gaussian NLL on the observed intensities, skipping French-Wilson.",

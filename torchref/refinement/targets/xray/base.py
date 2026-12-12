@@ -58,6 +58,13 @@ class XrayTarget(DataTarget):
 
     name: str = "xray"  # Will be overridden based on work/test set
 
+    #: Whether the likelihood stays valid when the scaler is a
+    #: :class:`~torchref.scaling.twin.TwinScaler`, whose amplitude is the root of the
+    #: twin-mixed intensity. True for the Gaussian and least-squares rows, whose
+    #: prediction is only a mean; a Rice row describes one untwinned structure factor
+    #: and needs a twinned form of its own (``ml_i_twin``).
+    supports_twinning: bool = False
+
     def __init__(
         self,
         data: "ReflectionData" = None,

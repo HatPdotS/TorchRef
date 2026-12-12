@@ -1,0 +1,137 @@
+"""Collection twinning through ``CollectionTwinScaler`` on a real dark/light pair (1DAW).
+
+Pinned: at ``a = 0`` the twinned scaler reproduces ``difference_i`` and the absolute
+``ml`` channel (``ml_twin`` against ``ml``), loss and gradient; at ``a > 0`` the loss
+changes and the gradient still reaches the light model; every dataset's scaled amplitude
+is the root of its twin-mixed intensity; ``ml_twin`` refuses an untwinned scaler and the
+two-moment path refuses a twin; difference-refine's scaler setup masks unmeasured mates
+and closes every dataset's free set; and the pooled fraction estimate stays small on
+untwinned data and is applied to the scaler.
+
+The law ``h,k,-l`` is not a lattice symmetry of 1DAW's monoclinic cell -- it only has to
+be an involution for these checks, and it leaves some mates unmeasured, which is what
+the masking check needs.
+"""
+
+import pytest
+import torch
+
+from torchref.refinement.targets.collection import (
+    CollectionDifferenceIntensityTarget,
+    CollectionMLTarget,
+    CollectionMLTwinTarget,
+)
+from torchref.scaling.twin import CollectionTwinScaler
+
+pytestmark = pytest.mark.integration
+
+LAW = "h,k,-l"
+
+
+@pytest.fixture
+def pair(loaded_reflection_data, sample_structure_pair):
+    from torchref.cli._common import load_model
+    from torchref.io import DatasetCollection
+    from torchref.model import ModelCollection
+
+    data = loaded_reflection_data
+    assert data.I is not None
+    models = [
+        load_model(
+            str(sample_structure_pair["model"]), max_res=2.05, device=data.device
+        )
+        for _ in range(2)
+    ]
+    with torch.no_grad():
+        models[1].xyz.refinable_params += 0.2
+    dc = DatasetCollection(device=data.device)
+    dc.add_dataset("dark", data, set_as_reference=True).add_dataset("light", data)
+    mc = ModelCollection(models, dark_key="dark")
+    mc.add_dark().add_timepoint("light", [0.8, 0.2])
+    return dc, mc
+
+
+def _scaler(dc, mc):
+    from torchref.scaling import CollectionScaler
+
+    return CollectionScaler(dc, mc).initialize()
+
+
+def _loss_and_grad(target, model):
+    model.xyz.refinable_params.grad = None
+    loss = target()
+    loss.backward()
+    return float(loss.detach()), model.xyz.refinable_params.grad.clone()
+
+
+@pytest.mark.parametrize(
+    "plain_cls, twin_cls",
+    [
+        (CollectionDifferenceIntensityTarget, CollectionDifferenceIntensityTarget),
+        (CollectionMLTarget, CollectionMLTwinTarget),
+    ],
+)
+def test_zero_fraction_reproduces_the_untwinned_rows(pair, plain_cls, twin_cls):
+    dc, mc = pair
+    scaler = _scaler(dc, mc)
+    light = mc.base_models[1]
+    l0, g0 = _loss_and_grad(plain_cls(dc, mc, scaler=scaler), light)
+    CollectionTwinScaler.convert(scaler).set_twin(LAW, 0.0)
+    twin = twin_cls(dc, mc, scaler=scaler)
+    l1, g1 = _loss_and_grad(twin, light)
+    # On an accelerator the density splat and the reductions are not bit-reproducible;
+    # run-to-run spread on MPS reaches ~2e-5 of the largest gradient.
+    assert l1 == pytest.approx(l0, rel=1e-5)
+    assert float((g1 - g0).abs().max()) <= 1e-4 * float(g0.abs().max())
+
+    scaler.set_twin_fraction(0.3)
+    twin.maintenance()
+    l2, g2 = _loss_and_grad(twin, light)
+    assert l2 != l0
+    assert torch.isfinite(g2).all() and g2.abs().sum() > 0
+
+
+def test_scaled_amplitude_is_twinned(pair):
+    dc, mc = pair
+    scaler = _scaler(dc, mc)
+    idx = CollectionTwinScaler.convert(scaler).set_twin(LAW, 0.25).index
+    target = CollectionDifferenceIntensityTarget(dc, mc, scaler=scaler)
+    with torch.no_grad():
+        amp = target._scaled_amp_full(dc["light"], mc["light"])
+        fcalc = dc["light"].structure_factors(mc["light"], recalc=True)
+        amp0 = scaler.untwinned_mixed(fcalc, mc["light"].fractions).abs()
+    expected = torch.sqrt(0.75 * amp0**2 + 0.25 * amp0[idx] ** 2)
+    strong = amp0 > 0.3 * amp0.mean()
+    torch.testing.assert_close(amp[strong], expected[strong], rtol=3e-5, atol=0)
+
+
+def test_refusals(pair):
+    dc, mc = pair
+    scaler = _scaler(dc, mc)
+    with pytest.raises(TypeError, match="CollectionTwinScaler"):
+        CollectionMLTwinTarget(dc, mc, scaler=scaler)()
+    CollectionTwinScaler.convert(scaler).set_twin(LAW, 0.1)
+    with pytest.raises(NotImplementedError, match="two-moment"):
+        scaler.forward_batched(None, None)
+
+
+def test_difference_refine_setup_masks_closes_and_estimates(pair):
+    from torchref.cli.collection_difference_refine import (
+        estimate_twin_fraction,
+        setup_scaler,
+    )
+
+    dc, mc = pair
+    free_before = {k: dc[k].rfree_flags == 0 for k in dc.keys()}
+    scaler = setup_scaler(dc, mc, dc["dark"].device, twin_law=LAW, twin_fraction=0.4)
+    idx, found = scaler.twin_index, scaler.twin_found
+    assert not bool(found.all())
+    for key in dc.keys():
+        data = dc[key]
+        assert torch.equal(data.masks["twin_mate"], found)
+        free = data.rfree_flags == 0
+        assert bool(free[free_before[key]].all())
+        assert torch.equal(free[found], free[idx][found])
+    est = estimate_twin_fraction(dc, mc, scaler)
+    assert 0.0 <= est.twin_fraction < 0.1
+    assert scaler.twin_fraction == est.twin_fraction

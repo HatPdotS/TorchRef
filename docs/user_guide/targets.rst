@@ -54,6 +54,22 @@ declares which measured column it compares against (``spec.observable``).
 
 - ``nll_i`` — Gaussian NLL on the observed intensities, weighted by
   :math:`\sigma(I)`. As ``nll``, but skips the French–Wilson conversion.
+- ``ml_i`` — intensity ML (MLI): the model error is the Rice density of ``ml_full``,
+  at variance :math:`\epsilon\beta_{model}` about :math:`\alpha|F_{calc}|`, and the
+  measurement error is a Gaussian on :math:`I_{obs}`. The unknown error-free
+  amplitude :math:`t` is integrated out against :math:`t^2`,
+
+  .. math::
+
+     p(I_{obs} \mid F_{calc}) = \int_0^\infty p_{model}(t)\,
+         \mathcal{N}(I_{obs};\, t^2,\, \sigma_I)\, dt,
+
+  by quadrature for both parities. It is the one intensity row with a model-error
+  term, so the one that controls overfitting. It costs more than ``ml_full``.
+- ``ml_i_twin`` — ``ml_i`` for a two-domain twin (:doc:`twinning`). The twinned true
+  intensity :math:`(1-a)J_1 + aJ_2`, each domain Rice about its own
+  :math:`\alpha|F_{calc}|`, is replaced by the single Rice with its mean and variance,
+  and ``ml_i`` is evaluated on that, at ``ml_i``'s cost. Needs a twin law.
 
 Use an intensity row when the signal lives in the *quadratic* part of the data —
 a population variance, an activation second moment. :math:`F_{obs}` on a merged
@@ -61,12 +77,13 @@ dataset is a French–Wilson posterior rather than a measurement: it is strictly
 positive, so it reshapes the weak tail and erases negative intensities, which is
 precisely the information such a signal is carried by.
 
-The axis is deliberately not square. There is no intensity Rice row, because Rice
-and the folded normal are distributions *of an amplitude* — the intensity
-analogue is the exponential / :math:`\chi^2_1` Wilson distribution, a different
-primitive rather than a different variance. R-factors are reported on amplitudes
-for every row regardless, so they stay comparable across the whole table. Intensity
-rows are not admissible as ``--scale-target``, which fails closed on them.
+The axis is deliberately not square. ``ml``, ``ml_noalpha`` and ``nll_beta`` have no
+intensity counterpart, because Rice and the folded normal are distributions *of an
+amplitude*; an intensity enters only once the measurement error is integrated
+against that amplitude, which is what ``ml_i`` does and why its amplitude twin is
+``ml_full``. R-factors are reported on amplitudes for every row regardless, so they
+stay comparable across the whole table. Intensity rows are not admissible as
+``--scale-target``, which fails closed on them.
 
 Collection X-ray Targets
 ------------------------

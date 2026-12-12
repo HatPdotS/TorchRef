@@ -46,7 +46,9 @@ and a ``refinement_history.json`` log.
   variance; ~4× the cost), ``nll_beta`` (the Gaussian large-signal limit of
   ``ml`` — diagnostic), ``nll`` (Gaussian weighted by σ_obs only, no model-error
   term), ``nll_i`` (as ``nll`` but on the observed *intensities*, skipping the
-  French–Wilson conversion), ``ls`` (unit-weight least squares) or ``ls_wunit_k1``
+  French–Wilson conversion), ``ml_i`` (as ``ml_full`` but on the observed
+  *intensities*: the intensity ML target), ``ml_i_twin`` (``ml_i`` for a two-domain
+  twin), ``ls`` (unit-weight least squares) or ``ls_wunit_k1``
   (Phenix-style, own global scale). ``--help`` lists them from the taxonomy table
   itself, which is authoritative.
 * ``--sigma-a-max`` upper bound on the per-shell Luzzati σ_A (default 0.99)
@@ -70,6 +72,11 @@ and a ``refinement_history.json`` log.
 * ``--wavelength`` Å, the wavelength the data were collected at. Given, the model
   includes anomalous f'/f'' and reads F(+)/F(-) as Bijvoet pairs; without it (or
   with ``0``) there is no anomalous scattering and the read is Friedel-merged
+* ``--twin-law`` refine as a two-domain twin under this reciprocal-space law
+  (``-h,-k,l`` may be given as it stands); without ``--xray-mode`` the mode becomes
+  ``ml_i_twin``. ``--twin-fraction`` sets ``a``, ``--refine-twin-fraction`` estimates
+  it, ``--keep-free-set`` keeps an input free set that splits twin mates. See
+  :doc:`twinning`
 * ``--dmin`` resolution cutoff
 * ``--output-format`` ``pdb`` / ``cif`` / ``both`` (default both)
 * ``--device`` ``auto`` (default) / ``cpu`` / ``cuda``. ``auto`` picks CUDA only
@@ -102,8 +109,10 @@ restraints.
 ``-dsf``/``--dark-structure-factor``, ``-lsf``/``--light-structure-factor``,
 ``--fraction`` (light-state population fraction, singular),
 ``--weight-schedule`` annealing schedule (default ``5,3,2``),
-``--n-cycles`` macro-cycles (default 3), ``--difference-target {difference,difference_sd}``
-(the difference row the schedule drives; default ``difference``), ``--ded-weight``,
+``--n-cycles`` macro-cycles (default 3), ``--difference-target
+{difference,difference_i,difference_sd}`` (the difference row the schedule drives;
+default ``difference``), the twinning options of ``torchref.refine`` (``difference``
+or ``difference_i`` with a twin law; :doc:`twinning`), ``--ded-weight``,
 ``--difference-gamma`` and ``--difference-sigma-scale`` for the difference MTZ (see
 ``torchref.difference-map``).
 
@@ -180,7 +189,8 @@ alone. By default everything goes onto the shared consensus scale;
 ``--reference-column``, ``--free-fraction`` (new sets, default 0.05),
 ``--max-free`` (new sets; because the cap depends on resolution, the run prints
 the ``--free-fraction`` that reproduces it), ``--seed`` (default: 0 for a new
-set, the reference hash when extending), ``--shell-size``,
+set, the reference hash when extending), ``--shell-size``, ``--twin-law`` (keep twin
+mates in one set: a new set gives each pair one flag, an inherited one is closed),
 ``--format {mtz,cif}``, ``--suffix``, ``--keep-old-flags``,
 ``--length-tol``/``--angle-tol``/``--force`` for the cell/space-group check.
 

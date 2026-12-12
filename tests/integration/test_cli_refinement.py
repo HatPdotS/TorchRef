@@ -95,6 +95,37 @@ class TestCLIRefine:
         assert "_refine." not in (outdir / "refined.cif").read_text()
 
     @pytest.mark.integration
+    def test_twinned_refinement(self, cli_script, test_files_dir, tmp_path):
+        """A law with a leading minus parses; the twinned ML row is the default mode;
+        the fraction is estimated and recorded with the law."""
+        import json
+
+        outdir = tmp_path / "refine_twin"
+        argv = [
+            sys.executable, str(cli_script),
+            "-m", str(test_files_dir / "pdb" / "2DQ6.pdb"),
+            "-sf", str(test_files_dir / "mtz" / "2DQ6.mtz"),
+            "-o", str(outdir),
+            "-n", "0",
+            "-v", "0",
+            "--twin-law", "-h,-k,l",
+            "--refine-twin-fraction",
+            "--device", "cpu",
+        ]  # fmt: skip
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=900)
+        assert result.returncode == 0, result.stderr[-800:]
+        params = json.loads((outdir / "refinement_history.json").read_text())["parameters"]
+        assert params["xray_mode"] == "ml_i_twin"
+        assert params["twin_law"] == "-h,-k,l"
+        assert 0.0 <= params["twin_fraction"] < 0.1
+
+        bad = subprocess.run(
+            argv[:-3] + ["--xray-mode", "ml", "--device", "cpu"],
+            capture_output=True, text=True, timeout=300,
+        )  # fmt: skip
+        assert bad.returncode != 0 and "cannot be twinned" in bad.stderr
+
+    @pytest.mark.integration
     @pytest.mark.slow
     @pytest.mark.cuda
     def test_cli_refine_cuda_end_to_end(self, cli_script, h_structure_pair, tmp_path):

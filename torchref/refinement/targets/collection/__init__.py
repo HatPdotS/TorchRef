@@ -20,6 +20,7 @@ from .xray import (
     CollectionDifferenceSigmaDTarget,
     CollectionDifferenceTarget,
     CollectionMLTarget,
+    CollectionMLTwinTarget,
 )
 from ._specs import (  # noqa: E402  (imports the rows above)
     COLLECTION_XRAY_TARGETS,
@@ -40,6 +41,7 @@ __all__ = [
     "CollectionDifferenceIntensityTarget",
     "CollectionDifferenceSigmaDTarget",
     "CollectionMLTarget",
+    "CollectionMLTwinTarget",
     "MultiModelGeometryTarget",
     "MultiModelADPTarget",
 ]

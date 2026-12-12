@@ -3,8 +3,10 @@
 ``IntensityObservableMixin`` reads ``I_obs`` and ``sigma(I)`` and predicts
 ``|F_calc|**2``, retaining negative intensities that French-Wilson amplitude
 conversion reshapes. Likelihoods, subsets and masks come from the target class;
-reported R-factors remain in amplitude space. Rice targets describe amplitudes
-and therefore have no intensity variant.
+reported R-factors remain in amplitude space. The mixin serves the Gaussian row
+defined here and the marginalised Rice row of
+:mod:`torchref.refinement.targets.xray.ml_intensity`; a bare Rice density describes an
+amplitude and has no intensity form without that marginalisation.
 """
 
 from typing import Tuple
@@ -109,6 +111,8 @@ class NLLIntensityXrayTarget(IntensityObservableMixin, XrayTarget):
     :meth:`~.base.XrayTarget.residuals` are the same expression by construction rather
     than by test.
     """
+
+    supports_twinning = True
 
     def forward(self, fcalc: torch.Tensor = None) -> torch.Tensor:
         """Summed Gaussian NLL of the observed intensities on this target's set."""

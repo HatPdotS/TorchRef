@@ -538,6 +538,7 @@ UNCOVERED: Dict[str, str] = {
     "ModelCollection": "needs several loaded models",
     "_SharedMixedModel": "internal view owned by ModelCollection",
     "Scaler": "needs a loaded model + data; covered in integration",
+    "TwinScaler": "needs a loaded model + data; covered by tests/unit/scaling/test_twin_scaler.py",
     "Restraints": "needs a model + monomer library",
     "DatasetCollection": "needs several loaded datasets",
     "Map": "needs data + model",
@@ -553,6 +554,8 @@ UNCOVERED: Dict[str, str] = {
     "CollectionTwoMomentIntensityTarget": "needs a dataset collection",
     "CollectionMLTarget": "needs a dataset collection",
     "CollectionDifferenceIntensityTarget": "needs a dataset collection",
+    "CollectionMLTwinTarget": "needs a dataset collection",
+    "CollectionTwinScaler": "needs a dataset collection",
     "ADPSigdTarget": "needs a model with ADPs",
     "AngleTarget": "needs a model with restraints",
     "ChiralTarget": "needs a model with restraints",
@@ -579,6 +582,8 @@ UNCOVERED: Dict[str, str] = {
     "MLXrayTarget": "needs model + data + scaler",
     "MLNoAlphaXrayTarget": "needs model + data + scaler",
     "MLFullXrayTarget": "needs model + data + scaler",
+    "MLIntensityXrayTarget": "needs model + data + scaler with intensities",
+    "MLIntensityTwinXrayTarget": "needs model + data + a twin scaler",
     "NLLBetaXrayTarget": "needs model + data + scaler",
 }
 

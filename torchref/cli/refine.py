@@ -27,6 +27,7 @@ from torchref.cli._common import (
     add_outdir_arg,
     add_output_format_args,
     add_single_model_args,
+    add_twin_args,
     add_wavelength_arg,
     add_weights_arg,
     build_column_names,
@@ -35,6 +36,8 @@ from torchref.cli._common import (
     parse_device_str,
     parse_weights,
     register_timing,
+    twin_args_error,
+    twin_law_argv,
     validate_files,
     write_refinement_outputs,
 )
@@ -221,12 +224,15 @@ Loss weights:
     add_adp_mode_arg(refine_group)
     add_wavelength_arg(refine_group)
 
+    add_twin_args(parser)
+
     res = parser.add_argument_group("Resolution")
     add_dmin_arg(res)
 
     add_general_args(parser)
 
-    args = parser.parse_args()
+    argv = twin_law_argv()
+    args = parser.parse_args(argv)
     configure_logging(args)
 
     import torch
@@ -235,6 +241,19 @@ Loss weights:
     from torchref.utils.serialization import convert_to_serializable
 
     register_timing()
+
+    from torchref.refinement.targets.xray._specs import XRAY_TARGETS
+
+    if args.twin_law is not None and not any(
+        a.split("=")[0] == "--xray-mode" for a in argv
+    ):
+        args.xray_mode = "ml_i_twin"
+    twin_err = twin_args_error(
+        args, XRAY_TARGETS.by_name(args.xray_mode).target_cls.supports_twinning
+    )
+    if twin_err:
+        print(f"Error: {twin_err}", file=sys.stderr)
+        sys.exit(1)
 
     # Parse weights
     manual_weights, weights_err = parse_weights(args.weights)
@@ -331,6 +350,10 @@ Loss weights:
         hydrogens=args.hydrogens,
         hydrogen_mode=args.hydrogen_mode,
         hydrogens_in_xray=args.hydrogens_in_xray,
+        twin_law=args.twin_law,
+        twin_fraction=args.twin_fraction,
+        refine_twin_fraction=args.refine_twin_fraction,
+        twin_close_free_set=not args.keep_free_set,
     )
 
     # Merge onto DEFAULT_GROUP_WEIGHTS so unspecified groups keep their defaults;
@@ -421,6 +444,10 @@ Loss weights:
             # archived run cannot be attributed to a scale target, and a change to the
             # default silently invalidates every cached score derived from these numbers.
             "scale_target": args.scale_target,
+            "twin_law": args.twin_law,
+            "twin_fraction_start": args.twin_fraction if args.twin_law else None,
+            "refine_twin_fraction": bool(args.refine_twin_fraction),
+            "twin_fraction": refinement.twin_fraction,
             **sigma_a_kwargs,
             "weights": manual_weights if manual_weights else None,
             "dmin": args.dmin,

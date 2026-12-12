@@ -9,6 +9,7 @@ from .factory import create_xray_target
 from .least_squares import LeastSquaresXrayTarget, UnitWeightK1XrayTarget
 from .ml import MLXrayTarget
 from .ml_full import MLFullXrayTarget
+from .ml_intensity import MLIntensityTwinXrayTarget, MLIntensityXrayTarget
 from .ml_noalpha import MLNoAlphaXrayTarget
 from .nll import NLLXrayTarget
 from .nll_beta import NLLBetaXrayTarget
@@ -23,7 +24,9 @@ __all__ = [
     "AlphaCentredMixin",
     "IntensityObservableMixin",
     "NLLIntensityXrayTarget",
-    # the five selectable likelihood rows
+    "MLIntensityXrayTarget",
+    "MLIntensityTwinXrayTarget",
+    # the five selectable amplitude likelihood rows
     "NLLXrayTarget",
     "NLLBetaXrayTarget",
     "MLXrayTarget",

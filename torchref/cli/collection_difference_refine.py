@@ -44,6 +44,7 @@ from torchref.cli._common import (
     add_outdir_arg,
     add_output_format_args,
     add_resolution_args,
+    add_twin_args,
     add_weights_arg,
     apply_metadata_args,
     build_dual_column_names,
@@ -56,6 +57,8 @@ from torchref.cli._common import (
     parse_device_str,
     parse_weights,
     register_timing,
+    twin_args_error,
+    twin_law_argv,
     validate_cif_files,
     validate_files,
 )
@@ -136,8 +139,23 @@ def setup_dataset_collection(sf_dark, sf_light, d_min, device, column_names_dark
     return dc
 
 
-def setup_scaler(dataset_collection, model_collection, device):
-    """Create a CollectionScaler with per-component solvent models."""
+def setup_scaler(
+    dataset_collection,
+    model_collection,
+    device,
+    twin_law=None,
+    twin_fraction=0.0,
+    close_free_set=True,
+):
+    """Create a CollectionScaler with per-component solvent models.
+
+    With ``twin_law`` the scaler is a
+    :class:`~torchref.scaling.twin.CollectionTwinScaler`, set before the first fit so the
+    scale is fitted to the twinned prediction. Every dataset then masks the reflections
+    whose mate is unmeasured (``masks["twin_mate"]``) and, with ``close_free_set``, moves
+    each work reflection whose mate is free into the free set. One index serves every
+    dataset: the collection canonicalises one shared reflection list.
+    """
     from torchref.scaling import CollectionScaler
 
     scaler = CollectionScaler(
@@ -145,10 +163,66 @@ def setup_scaler(dataset_collection, model_collection, device):
         model_collection=model_collection,
         device=device,
     )
+    if twin_law is not None:
+        from torchref.scaling.twin import CollectionTwinScaler, prepare_twinned_data
+
+        index = CollectionTwinScaler.convert(scaler).set_twin(twin_law, twin_fraction)
+        for key in dataset_collection.keys():
+            n_moved = prepare_twinned_data(
+                dataset_collection[key], index, close_free_set
+            )
+            log.info(f"  {key}: {n_moved} work reflections moved to the free set")
+        log.info(
+            f"Twin law {twin_law}: mate measured for {int(index.found.sum())}/"
+            f"{len(index.found)} reflections"
+        )
     scaler.initialize()
     scaler.screen_solvent_params_joint()
     scaler.refine_lbfgs_joint()
     return scaler
+
+
+def estimate_twin_fraction(dataset_collection, model_collection, scaler):
+    """Estimate the twin fraction from every dataset's work-set intensities and set it.
+
+    Pools the dark and light intensities against their own **untwinned** model
+    intensities, with a free scale and offset per dataset and resolution shell; see
+    :func:`~torchref.refinement.model_error_estimation.twin_fraction.estimate_twin_fraction`.
+    The difference target is never used: its gradient in the fraction is biased toward
+    0.5 by the light model's error. Amplitude-only data are squared.
+    """
+    import torch
+
+    from torchref.refinement.model_error_estimation.twin_fraction import (
+        estimate_twin_fraction as estimate,
+    )
+    from torchref.refinement.targets.collection._util import common_geom
+
+    dc, mc = dataset_collection, model_collection
+    keys = list(dc.keys())
+    with torch.no_grad():
+        I_calc = torch.stack(
+            [
+                scaler.untwinned_mixed(
+                    dc[k].structure_factors(mc[k], recalc=True), mc[k].fractions
+                ).abs()
+                ** 2
+                for k in keys
+            ]
+        )
+        has_I = all(dc[k].I is not None for k in keys)
+        I_obs = dc.stack_I_obs(keys) if has_I else dc.stack_F_obs(keys) ** 2
+        I_obs = I_obs.to(I_calc.dtype)
+        mask = dc.stack_masks(keys, use_set="work") & scaler.twin_found
+        mask &= torch.isfinite(I_obs)
+        dss = common_geom(dc[keys[0]])[1]
+        est = estimate(I_obs, I_calc, scaler.twin_index, mask, dss)
+    scaler.set_twin_fraction(est.twin_fraction)
+    log.info(
+        f"  Twin fraction (pooled work-set intensities): {est.twin_fraction:.4f} "
+        f"+- {est.stderr:.4f}"
+    )
+    return est
 
 
 def setup_dark_scaler(model_dark, data_dark, device):
@@ -206,6 +280,10 @@ def setup_loss_state(
 ):
     """Build LossState with collection-aware targets.
 
+    With a :class:`~torchref.scaling.twin.CollectionTwinScaler` only the rows that
+    support twinning are registered (``difference``, ``difference_i``), and the absolute
+    channel is ``ml_twin``.
+
     Geometry and ADP restraints are applied only to the light base model
     (the dark model is a frozen reference).
 
@@ -215,19 +293,22 @@ def setup_loss_state(
         Also register the two-moment intensity target, which fits merged intensities
         under ``|F(alpha)|^2 + sigma_alpha^2 |dF|^2``. Requires I/SIGI on every
         dataset. Default False.
-    difference_target : {"difference", "difference_sd"}, optional
-        Which difference row the weight schedule drives. Both are registered, as
-        ``xray/difference`` and ``xray/difference_sd``; the other keeps the weight in
-        ``target_weights`` (zero by default).
+    difference_target : {"difference", "difference_i", "difference_sd"}, optional
+        Which difference row the weight schedule drives. ``difference`` and (untwinned)
+        ``difference_sd`` are always registered, ``difference_i`` when selected, with its
+        weight calibrated to the amplitude row's gradient norm; the others keep the
+        weight in ``target_weights`` (zero by default).
     difference_config : DifferencePowerConfig, optional
         Its ``gamma`` fixes the dark-amplitude exponent of the ``difference_sd`` fit.
     """
     from torchref.refinement import LossState
     from torchref.refinement.targets import TotalADPTarget, TotalGeometryTarget
     from torchref.refinement.targets.collection import (
+        CollectionDifferenceIntensityTarget,
         CollectionDifferenceSigmaDTarget,
         CollectionDifferenceTarget,
         CollectionMLTarget,
+        CollectionMLTwinTarget,
     )
     from torchref.refinement.targets.similarity import CoordinateSimilarityTarget
 
@@ -239,18 +320,27 @@ def setup_loss_state(
     diff_target = CollectionDifferenceTarget(
         dataset_collection, model_collection, scaler=scaler,
     )
-    diff_sd_target = CollectionDifferenceSigmaDTarget(
-        dataset_collection,
-        model_collection,
-        scaler=scaler,
-        difference_config=difference_config,
-    )
-    selected_diff = {"difference": diff_target, "difference_sd": diff_sd_target}[
-        difference_target
-    ]
-    ml_target = CollectionMLTarget(
-        dataset_collection, model_collection, scaler=scaler,
-    )
+    twinned = hasattr(scaler, "untwinned_mixed")
+    rows = {"difference": diff_target}
+    if not twinned:
+        rows["difference_sd"] = CollectionDifferenceSigmaDTarget(
+            dataset_collection,
+            model_collection,
+            scaler=scaler,
+            difference_config=difference_config,
+        )
+    if difference_target == "difference_i":
+        rows["difference_i"] = CollectionDifferenceIntensityTarget(
+            dataset_collection, model_collection, scaler=scaler,
+        )
+        # The schedule's weights were set against the amplitude row; an intensity
+        # row's gradient is orders of magnitude larger.
+        rows["difference_i"].calibrate_base_weight(
+            diff_target, list(model_light.parameters())
+        )
+    selected_diff = rows[difference_target]
+    ml_cls = CollectionMLTwinTarget if twinned else CollectionMLTarget
+    ml_target = ml_cls(dataset_collection, model_collection, scaler=scaler)
     geom_target = TotalGeometryTarget(model_light)
     adp_target = TotalADPTarget(model_light)
 
@@ -258,8 +348,8 @@ def setup_loss_state(
         model_dark=model_dark, model_light=model_light, alpha=similarity_alpha,
     )
 
-    state.register_target("xray/difference", diff_target)
-    state.register_target("xray/difference_sd", diff_sd_target)
+    for name, row in rows.items():
+        state.register_target(f"xray/{name}", row)
     state.register_target("xray/ml", ml_target)
     state.register_target("geometry", geom_target)
     state.register_target("adp", adp_target)
@@ -1091,6 +1181,7 @@ Examples:
     )
 
     add_dual_model_args(parser)
+    add_twin_args(parser)
 
     output = parser.add_argument_group("Output")
     add_outdir_arg(output, help="Output directory for refined structures and maps")
@@ -1102,11 +1193,12 @@ Examples:
     refine = parser.add_argument_group("Refinement")
     refine.add_argument(
         "--difference-target",
-        choices=("difference", "difference_sd"),
+        choices=("difference", "difference_i", "difference_sd"),
         default="difference",
         help="Difference row the weight schedule drives: 'difference' is the Gaussian "
-        "under the measurement variance, 'difference_sd' centres on "
-        "alpha*dF_calc with the model's unexplained power added to the variance "
+        "under the measurement variance, 'difference_i' the same on intensities "
+        "(needs I/SIGI), 'difference_sd' centres on alpha*dF_calc with the model's "
+        "unexplained power added to the variance; it cannot be twinned "
         "(default: difference).",
     )
     refine.add_argument(
@@ -1174,8 +1266,18 @@ Examples:
 
     add_general_args(parser)
 
-    args = parser.parse_args()
+    args = parser.parse_args(twin_law_argv())
     configure_logging(args)
+    twin_err = twin_args_error(
+        args, args.difference_target != "difference_sd" and not args.two_moment
+    )
+    if twin_err:
+        print(
+            f"Error: {twin_err} Use --difference-target difference or difference_i, "
+            "without --two-moment.",
+            file=sys.stderr,
+        )
+        return 1
 
     import torch
 
@@ -1225,6 +1327,7 @@ Examples:
     difference_key = f"xray/{args.difference_target}"
     target_weights["xray/difference"] = 0.0
     target_weights["xray/difference_sd"] = 0.0
+    target_weights["xray/difference_i"] = 0.0
     target_weights[difference_key] = weight_schedule[0]
     target_weights["similarity"] = args.similarity_weight
     user_weights, err = parse_weights(args.weights)
@@ -1331,7 +1434,17 @@ Examples:
     # --- Setup scaler ---
     log.info("Setting up joint scaler...")
 
-    scaler = setup_scaler(dc, mc, device)
+    scaler = setup_scaler(
+        dc,
+        mc,
+        device,
+        twin_law=args.twin_law,
+        twin_fraction=args.twin_fraction,
+        close_free_set=not args.keep_free_set,
+    )
+    if args.refine_twin_fraction:
+        estimate_twin_fraction(dc, mc, scaler)
+        scaler.refine_lbfgs_joint()
 
     if enabled(log, logging.INFO):
         r_work_d, r_free_d = compute_rfactors(dark, data_dark, scaler)
@@ -1416,6 +1529,8 @@ Examples:
 
             # Update solvent masks and re-refine scaler jointly
             scaler.update_solvent()
+            if args.refine_twin_fraction:
+                estimate_twin_fraction(dc, mc, scaler)
             scaler.refine_lbfgs_joint()
 
             if enabled(log, logging.INFO):
@@ -1653,6 +1768,9 @@ Examples:
             "n_steps": args.n_steps,
             "max_iter": args.max_iter,
             "weights": target_weights,
+            "twin_law": args.twin_law,
+            "twin_fraction": getattr(scaler, "twin_fraction", None),
+            "twin_fraction_refined": bool(args.refine_twin_fraction),
         },
         "results": {
             "r_factor_dark": dict(

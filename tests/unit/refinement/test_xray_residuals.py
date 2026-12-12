@@ -33,10 +33,15 @@ def refinement(pdb_dir, mtz_dir):
         pytest.skip("1DAW fixture not present")
     from torchref import LBFGSRefinement
 
+    from torchref.scaling.twin import TwinScaler
+
     ref = LBFGSRefinement(
         data_file=str(mtz), pdb=str(pdb), target_mode="ml"
     )
     ref.get_scales()
+    # A twin scaler at a = 0 is the plain scaler bit for bit, and lets the ml_i_twin
+    # row, which refuses an untwinned scaler, through the same checks as every other.
+    TwinScaler.convert(ref.scaler).set_twin("h,k,-l", 0.0)
     return ref
 
 

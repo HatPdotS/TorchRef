@@ -213,6 +213,8 @@ def test_each_mode_has_its_own_class():
     from torchref.refinement.targets.xray import (
         LeastSquaresXrayTarget,
         MLFullXrayTarget,
+        MLIntensityTwinXrayTarget,
+        MLIntensityXrayTarget,
         MLNoAlphaXrayTarget,
         MLXrayTarget,
         NLLBetaXrayTarget,
@@ -226,6 +228,8 @@ def test_each_mode_has_its_own_class():
         "ml": MLXrayTarget,
         "ml_noalpha": MLNoAlphaXrayTarget,
         "ml_full": MLFullXrayTarget,
+        "ml_i": MLIntensityXrayTarget,
+        "ml_i_twin": MLIntensityTwinXrayTarget,
         "nll_beta": NLLBetaXrayTarget,
         "nll": NLLXrayTarget,
         "nll_i": NLLIntensityXrayTarget,
@@ -267,7 +271,7 @@ def test_the_observable_is_a_row_property_not_a_flag():
         assert getattr(spec.target_cls, "observable", "amplitude") == spec.observable
         by_obs.setdefault(spec.observable, []).append(spec.name)
 
-    assert "nll_i" in by_obs["intensity"], "the intensity row went missing from the table"
+    assert set(by_obs["intensity"]) == {"nll_i", "ml_i", "ml_i_twin"}, by_obs["intensity"]
     assert "nll" in by_obs["amplitude"]
 
     # Not a constructor flag anywhere.
@@ -281,23 +285,37 @@ def test_the_observable_is_a_row_property_not_a_flag():
         )
 
 
-def test_rice_has_no_intensity_row():
-    """Rice is amplitude-only *by nature*, so the observable axis is not square.
+def test_an_intensity_sigma_a_row_integrates_the_measurement_error():
+    """A bare Rice density cannot be an intensity row; a marginalised one can.
 
-    Rice and the folded normal are distributions of an amplitude; the intensity analogue is
-    the exponential / chi-square_1 Wilson distribution, a different primitive. If a future
-    row pairs a Rice class with ``observable="intensity"`` it is a modelling error, not a
-    new feature -- so pin it here rather than discovering it from a bad refinement.
+    Rice and the folded normal are distributions of an amplitude, so pairing one with
+    ``observable="intensity"`` directly would be a modelling error. The one admissible
+    form integrates the error-free amplitude against a Gaussian on the intensity,
+    which means the row must read ``beta_model`` (the measurement error is integrated,
+    so the total ``beta`` would count it twice) and must bring its own likelihood
+    rather than inherit an amplitude one.
     """
-    from torchref.refinement.targets.xray import SigmaAXrayTarget
+    from torchref.refinement.targets.xray import MLFullXrayTarget, SigmaAXrayTarget
     from torchref.refinement.targets.xray._specs import XRAY_TARGETS
 
+    amplitude_likelihoods = {
+        spec.target_cls._per_refl
+        for spec in XRAY_TARGETS.specs
+        if spec.observable == "amplitude"
+    }
+    checked = []
     for spec in XRAY_TARGETS.specs:
-        if spec.observable != "intensity":
+        cls = spec.target_cls
+        if spec.observable != "intensity" or not issubclass(cls, SigmaAXrayTarget):
             continue
-        assert not issubclass(
-            spec.target_cls, SigmaAXrayTarget
-        ), f"{spec.name} pairs an amplitude distribution with intensities"
+        assert cls._model_error is MLFullXrayTarget._model_error, (
+            f"{spec.name} reads the total beta but integrates sigma(I) as well"
+        )
+        assert cls._per_refl not in amplitude_likelihoods, (
+            f"{spec.name} evaluates an amplitude likelihood on intensities"
+        )
+        checked.append(spec.name)
+    assert checked == ["ml_i", "ml_i_twin"], checked
 
 
 def test_only_the_estimator_backed_rows_own_an_estimator():
@@ -312,7 +330,7 @@ def test_only_the_estimator_backed_rows_own_an_estimator():
     )
     from torchref.refinement.targets.xray._specs import XRAY_TARGETS
 
-    for name in ("ml", "ml_noalpha", "nll_beta", "ml_full"):
+    for name in ("ml", "ml_noalpha", "nll_beta", "ml_full", "ml_i"):
         cls = XRAY_TARGETS.by_name(name).target_cls
         assert issubclass(cls, SigmaAXrayTarget), name
     assert not issubclass(NLLXrayTarget, SigmaAXrayTarget)
@@ -330,10 +348,12 @@ def test_which_likelihood_each_row_evaluates(monkeypatch):
     when the call moves.
     """
     import torchref.refinement.targets.xray.ml_full as ml_full_mod
+    import torchref.refinement.targets.xray.ml_intensity as ml_intensity_mod
     import torchref.refinement.targets.xray.ml_noalpha as ml_noalpha_mod
     import torchref.refinement.targets.xray.nll_beta as nll_beta_mod
     from torchref.refinement.targets.xray import (
         MLFullXrayTarget,
+        MLIntensityXrayTarget,
         MLNoAlphaXrayTarget,
         MLXrayTarget,
         NLLBetaXrayTarget,
@@ -350,6 +370,9 @@ def test_which_likelihood_each_row_evaluates(monkeypatch):
     monkeypatch.setattr(ml_noalpha_mod, "rice_per_refl", _stub("rice"))
     monkeypatch.setattr(nll_beta_mod, "nll_per_refl", _stub("nll"))
     monkeypatch.setattr(ml_full_mod, "rice_marginal_per_refl", _stub("rice_marginal"))
+    monkeypatch.setattr(
+        ml_intensity_mod, "ml_intensity_nll_per_refl", _stub("intensity_marginal")
+    )
 
     n = 8
     ctx = _fake_ctx(n)
@@ -358,6 +381,7 @@ def test_which_likelihood_each_row_evaluates(monkeypatch):
         (MLNoAlphaXrayTarget, "rice"),
         (NLLBetaXrayTarget, "nll"),
         (MLFullXrayTarget, "rice_marginal"),
+        (MLIntensityXrayTarget, "intensity_marginal"),
     ):
         fired.clear()
         cls()._per_refl(ctx)
@@ -371,6 +395,7 @@ def _fake_ctx(n):
     class _Sub:
         kind = "all"  # ml_full keys its parity cache on this
         centric = torch.zeros(n, dtype=torch.bool)
+        I = sigI = torch.ones(n, dtype=DT)  # read by the intensity row alone
 
         def select(self, t):
             return t
@@ -432,6 +457,7 @@ def test_mean_centring_is_intrinsic_to_the_spec_not_a_flag():
 
     from torchref.refinement.targets.xray import (
         MLFullXrayTarget,
+        MLIntensityXrayTarget,
         MLNoAlphaXrayTarget,
         MLXrayTarget,
         NLLBetaXrayTarget,
@@ -441,7 +467,7 @@ def test_mean_centring_is_intrinsic_to_the_spec_not_a_flag():
 
     # No target may take a mode selector of any kind: that is the whole point of the split.
     for cls in (MLXrayTarget, MLNoAlphaXrayTarget, MLFullXrayTarget, NLLBetaXrayTarget,
-                NLLXrayTarget, SigmaAXrayTarget):
+                MLIntensityXrayTarget, NLLXrayTarget, SigmaAXrayTarget):
         params = set(inspect.signature(cls.__init__).parameters)
         assert "use_alpha" not in params, f"{cls.__name__}: use_alpha came back as a flag"
         assert not ({"spec", "mode", "distribution", "variance", "mean"} & params), (
@@ -459,7 +485,7 @@ def test_mean_centring_is_intrinsic_to_the_spec_not_a_flag():
             return t
 
     F_calc = torch.arange(1, 5, dtype=DT)
-    for cls in (MLXrayTarget, MLFullXrayTarget):
+    for cls in (MLXrayTarget, MLFullXrayTarget, MLIntensityXrayTarget):
         got = cls()._mean(F_calc, _Est(), _Sub())
         assert torch.equal(got, 2.0 * F_calc), f"{cls.__name__} does not centre on alpha"
     for cls in (MLNoAlphaXrayTarget, NLLBetaXrayTarget):

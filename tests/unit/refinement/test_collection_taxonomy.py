@@ -17,6 +17,7 @@ def test_each_row_has_its_own_class():
         CollectionDifferenceSigmaDTarget,
         CollectionDifferenceTarget,
         CollectionMLTarget,
+        CollectionMLTwinTarget,
     )
 
     expected = {
@@ -25,6 +26,7 @@ def test_each_row_has_its_own_class():
         "difference_sd": CollectionDifferenceSigmaDTarget,
         "two_moment": CollectionTwoMomentIntensityTarget,
         "ml": CollectionMLTarget,
+        "ml_twin": CollectionMLTwinTarget,
     }
     assert set(expected) == set(
         COLLECTION_XRAY_TARGETS.names
@@ -58,7 +60,7 @@ def test_the_observable_is_declared_not_passed():
         )
 
     assert set(by_obs["intensity"]) == {"difference_i", "two_moment"}
-    assert set(by_obs["amplitude"]) == {"difference", "difference_sd", "ml"}
+    assert set(by_obs["amplitude"]) == {"difference", "difference_sd", "ml", "ml_twin"}
 
     with pytest.raises(ValueError, match="observable"):
         CollectionXrayTargetSpec(

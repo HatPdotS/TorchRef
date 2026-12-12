@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Dict, List, NamedTuple
 
 import torch
 
+from torchref._logging import get_logger
+
 from torchref.base.metrics.rfactor import rfactor_work_free
 from torchref.base.targets.xray_likelihoods import (
     SIGMA_FLOOR_ABS,
@@ -40,6 +42,9 @@ if TYPE_CHECKING:
 # Percentiles reported for the per-dataset R-factor distribution.
 _R_PERCENTILES = (0.10, 0.25, 0.50, 0.75, 0.90)
 _R_PCT_LABELS = ("p10", "p25", "p50", "p75", "p90")
+
+
+log = get_logger(__name__)
 
 
 class CollectionLossInputs(NamedTuple):
@@ -126,6 +131,13 @@ class CollectionXrayTarget(Target):
         precedence over ``use_work_set``; derived from it if None.
     """
 
+    #: Whether the likelihood stays valid when the scaler is a
+    #: :class:`~torchref.scaling.twin.CollectionTwinScaler`, whose amplitudes are the
+    #: roots of twin-mixed intensities. True for the Gaussian difference rows; a Rice
+    #: row needs a twinned form (``ml_twin``), and the two-moment row needs the batched
+    #: scaler path, which a twin cannot provide.
+    supports_twinning: bool = False
+
     name: str = "collection_xray"
 
     #: Which measured column this row fits: ``"amplitude"`` or ``"intensity"``. Declared
@@ -190,6 +202,75 @@ class CollectionXrayTarget(Target):
         for bm in getattr(self._model_collection, "base_models", []):
             if hasattr(bm, "reset_cache"):
                 bm.reset_cache()
+
+    def calibrate_base_weight(
+        self, reference, parameters, ratio: float = 1.0, floor: float = 1e-12
+    ) -> float:
+        """Set ``base_weight`` so this target pushes as hard as ``reference``.
+
+        Matched on the **gradient norm** with respect to the refined parameters, not on
+        the loss value. A large loss with a flat gradient moves nothing, so loss
+        magnitude is the wrong thing to equalise; what competes with the geometry and
+        similarity restraints is the size of the step this term asks for.
+
+        This is the per-cycle gradient-ratio weighting the collection targets' base
+        weights were a stopgap for, applied once at setup rather than every cycle --
+        enough to put an intensity target and an amplitude target on the same footing,
+        which is otherwise a several-orders-of-magnitude mismatch.
+
+        Parameters
+        ----------
+        reference : Target
+            The target to match, normally the difference target already driving the
+            refinement.
+        parameters : iterable of torch.nn.Parameter
+            The parameters actually being refined; only those with ``requires_grad``
+            are used.
+        ratio : float, optional
+            Desired ratio of this target's gradient norm to the reference's. Default
+            1.0 (equal footing); below 1 makes this target the junior partner.
+        floor : float, optional
+            Guard for a vanishing reference gradient.
+
+        Returns
+        -------
+        float
+            The ``base_weight`` that was set.
+        """
+        params = [p for p in parameters if p.requires_grad]
+        if not params:
+            raise ValueError("No refinable parameters given; cannot calibrate.")
+
+        def _grad_norm(target, scale_out=1.0):
+            grads = torch.autograd.grad(
+                target.forward(), params, retain_graph=False, allow_unused=True
+            )
+            total = sum(
+                float((g.detach() ** 2).sum()) for g in grads if g is not None
+            )
+            return (total**0.5) / scale_out
+
+        saved = self.base_weight
+        self.base_weight = 1.0
+        try:
+            own = _grad_norm(self)
+        finally:
+            self.base_weight = saved
+
+        ref = _grad_norm(reference)
+        if own <= floor:
+            log.info(
+                "  two-moment calibration: own gradient is ~0, leaving "
+                f"base_weight at {self.base_weight:.4g}"
+            )
+            return self.base_weight
+
+        self.base_weight = float(ratio * max(ref, floor) / own)
+        log.info(
+            f"  two-moment weight calibration: |grad_ref|={ref:.4g}, "
+            f"|grad_self|={own:.4g}  ->  base_weight={self.base_weight:.4g}"
+        )
+        return self.base_weight
 
     def _scaled_amp_full(self, data, model, recalc: bool = True) -> torch.Tensor:
         """Full-size, scaled ``|F_calc|`` for one data-model pair, on the canonical
