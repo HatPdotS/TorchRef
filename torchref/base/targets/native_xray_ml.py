@@ -36,7 +36,7 @@ class _MarginalXrayNative(torch.autograd.Function):
         if n > 0:
             gl_x, gl_w = _gl_nodes(n_quad, obs.dtype, obs.device)
             gl_x, gl_w = dense(gl_x, gl_w)
-            f32 = torch.float32
+            f32 = torch.float32  # dtype-ok: marginal_xray_nll_f32 Rust kernel ABI contract
             native().marginal_xray_nll_f32(
                 buf(out_nll, f32, "out_nll"),
                 buf(out_dFc, f32, "out_dFc"),
