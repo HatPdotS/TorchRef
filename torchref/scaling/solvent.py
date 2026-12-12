@@ -213,7 +213,6 @@ class SolventModel(DeviceMixin, DebugMixin, nn.Module):
 
         # Full initialization with model
         self.model = ModuleReference(model)  # Store reference to model
-        self.model.get_vdw_radii()  # Ensure VdW radii are available
         assert self.model, "Model is not initialized"
 
         # Phenix-style parameters
@@ -222,7 +221,7 @@ class SolventModel(DeviceMixin, DebugMixin, nn.Module):
 
         # For find_relevant_voxels: need to search far enough to capture accessible surface
         # Maximum possible distance is max(VdW) + solvent_radius
-        self.max_radius_angstrom = self.model.get_vdw_radii().max() + radius
+        self.max_radius_angstrom = self._max_vdw_radius(model) + radius
 
         if not isinstance(k_solvent, torch.Tensor):
             k_solvent = torch.tensor(
@@ -297,54 +296,55 @@ class SolventModel(DeviceMixin, DebugMixin, nn.Module):
             den = (w * ss * ss).sum().clamp(min=1e-30)
             return float(-num / den)
 
-    def get_solvent_mask(self):
-        """
-        Generate solvent mask following Phenix's three-step process.
+    @staticmethod
+    def _is_mixed_model(model) -> bool:
+        """Whether ``model`` is a :class:`~torchref.model.mixed_model.MixedModel`."""
+        from torchref.model.mixed_model import MixedModel
 
-        Step 1 (dilation): classify voxels around each atom as protein
-            (inside VdW), boundary (between VdW and VdW+solvent_radius), or
-            bulk solvent (further out). Built in chunks over atoms so peak
-            memory is O(atom_chunk_size × N_box_voxels) rather than
-            O(N_atoms × N_box_voxels) — critical because for typical
-            macromolecule + grid combinations the dense form is multi-GB.
+        return isinstance(model, MixedModel)
 
-        Step 2 (symmetry expansion): transform the sparse ASU protein /
-            boundary voxel indices through each symop and scatter into the
-            P1 grid masks.
+    @classmethod
+    def _max_vdw_radius(cls, model) -> torch.Tensor:
+        """Largest atomic VdW radius across ``model`` (or every constituent of a MixedModel)."""
+        if cls._is_mixed_model(model):
+            radii_max = [m.get_vdw_radii().max() for m in model.models]
+            return torch.stack(radii_max).max()
+        return model.get_vdw_radii().max()
 
-        Step 3 (erosion): a boundary voxel becomes solvent if any voxel
-            within ``erosion_radius`` of it is bulk solvent, computed with a
-            precomputed spherical structuring element under circular padding.
+    def _build_single_model_mask(self, model) -> torch.Tensor:
+        """Phenix three-step binary solvent mask for one single-conformer model.
+
+        Parameters
+        ----------
+        model : ModelFT
+            Single atomic model supplying coordinates, VdW radii, cell and space group.
 
         Returns
         -------
         torch.Tensor
-            Solvent mask (boolean) where True = solvent.
+            Boolean solvent mask of shape ``(nx, ny, nz)``, True = solvent.
         """
         import torch.nn.functional as F
 
-        log.debug("\n=== Phenix-Style Bulk Solvent Mask Calculation ===")
-        log.debug(f"Solvent radius (dilation): {self.solvent_radius:.2f} Å")
-        log.debug(f"Shrink truncation radius (erosion): {self.erosion_radius:.2f} Å")
-
-        xyz = self.model.xyz()  # (N_atoms, 3)
-        vdw_radii = self.model.get_vdw_radii()  # (N_atoms,)
+        xyz = model.xyz()  # (N_atoms, 3)
+        vdw_radii = model.get_vdw_radii()  # (N_atoms,)
         if self.ignore_hydrogens:
             # Heavy-atom radii are calibrated for masks built without hydrogens, so
             # adding hydrogen spheres on top would exclude solvent twice.
-            heavy = ~self.model.ctx.topology.atoms.is_hydrogen.to(xyz.device)
+            heavy = ~model.ctx.topology.atoms.is_hydrogen.to(xyz.device)
             if not bool(heavy.all()):
                 xyz = xyz[heavy]
                 vdw_radii = vdw_radii[heavy]
-        inv_frac = self.model.inv_fractional_matrix
-        frac = self.model.fractional_matrix
+        inv_frac = model.inv_fractional_matrix
+        frac = model.fractional_matrix
 
         with torch.no_grad():
-            spacegroup = self.model.fft.spacegroup
+            spacegroup = model.fft.spacegroup
             n_ops = spacegroup.n_ops
-            grid_shape = self.model.grid_shape
-            device = self.model.device
+            grid_shape = model.grid_shape
+            device = model.device
             n_atoms = xyz.shape[0]
+            max_radius = vdw_radii.max() + self.solvent_radius if n_atoms > 0 else self.max_radius_angstrom
 
             # --- Step 1: dilation, chunked over atoms ---
             # Plain-scatter sphere splat (same pattern as the variable-radius CPU
@@ -370,7 +370,7 @@ class SolventModel(DeviceMixin, DebugMixin, nn.Module):
             # `vdw + solvent_radius` of the atom fall outside the ball around the node,
             # are never tested, and default to bulk solvent.
             local_offsets = _voxel_offsets_within(
-                self.max_radius_angstrom + half_voxel_diagonal(frac, grid_shape),
+                max_radius + half_voxel_diagonal(frac, grid_shape),
                 grid_dims,
                 frac,
                 device,
@@ -474,7 +474,7 @@ class SolventModel(DeviceMixin, DebugMixin, nn.Module):
                     TRACE,
                     f"After symmetry: protein={protein_mask.sum().item()} "
                     f"boundary={boundary_mask.sum().item()} "
-                    f"solvent={definitely_solvent.sum().item()} / {total_voxels}"
+                    f"solvent={definitely_solvent.sum().item()} / {total_voxels}",
                 )
 
             # --- Step 3: erosion ---
@@ -516,7 +516,62 @@ class SolventModel(DeviceMixin, DebugMixin, nn.Module):
 
             voxels_to_flip = boundary_mask & dilated_solvent
             protein_with_boundary = (protein_mask | boundary_mask) & (~voxels_to_flip)
-            solvent_mask = ~protein_with_boundary
+            return ~protein_with_boundary
+
+    def get_solvent_mask(self):
+        """
+        Generate solvent mask following Phenix's three-step process.
+
+        Step 1 (dilation): classify voxels around each atom as protein
+            (inside VdW), boundary (between VdW and VdW+solvent_radius), or
+            bulk solvent (further out). Built in chunks over atoms so peak
+            memory is O(atom_chunk_size × N_box_voxels) rather than
+            O(N_atoms × N_box_voxels) — critical because for typical
+            macromolecule + grid combinations the dense form is multi-GB.
+
+        Step 2 (symmetry expansion): transform the sparse ASU protein /
+            boundary voxel indices through each symop and scatter into the
+            P1 grid masks.
+
+        Step 3 (erosion): a boundary voxel becomes solvent if any voxel
+            within ``erosion_radius`` of it is bulk solvent, computed with a
+            precomputed spherical structuring element under circular padding.
+
+        When ``self.model`` is a :class:`~torchref.model.mixed_model.MixedModel`,
+        builds the binary mask for each constituent model and stores their
+        fraction-weighted mean (a floating-point fractional mask on ``[0, 1]``).
+        By linearity of the Fourier transform, transforming that mean mask yields
+        the exact fraction-weighted sum of the constituent solvent structure
+        factors.
+
+        Returns
+        -------
+        torch.Tensor
+            Solvent mask of shape ``(nx, ny, nz)``: boolean (True = solvent) for
+            a single model, or floating-point in ``[0, 1]`` for a ``MixedModel``.
+        """
+        log.debug("\n=== Phenix-Style Bulk Solvent Mask Calculation ===")
+        log.debug(f"Solvent radius (dilation): {self.solvent_radius:.2f} Å")
+        log.debug(f"Shrink truncation radius (erosion): {self.erosion_radius:.2f} Å")
+
+        model_obj = (
+            self.model.module if isinstance(self.model, ModuleReference) else self.model
+        )
+
+        with torch.no_grad():
+            if self._is_mixed_model(model_obj):
+                mask_dtype = self.log_k_solvent.dtype
+                fractions = model_obj.fractions.detach().to(
+                    device=model_obj.device, dtype=mask_dtype
+                )
+                mean_mask = None
+                for member, weight in zip(model_obj.models, fractions):
+                    member_mask = self._build_single_model_mask(member).to(mask_dtype)
+                    weighted = member_mask * weight
+                    mean_mask = weighted if mean_mask is None else mean_mask + weighted
+                solvent_mask = mean_mask
+            else:
+                solvent_mask = self._build_single_model_mask(model_obj)
 
             self.register_buffer("solvent_mask", solvent_mask)
 
