@@ -7,7 +7,11 @@ refined, which lives only in the model's parameter wrappers. An atom table is re
 by :meth:`ModelContext.from_atoms`, which splits it into the topology and the
 :class:`AtomValues` the wrappers are built from; :meth:`ModelContext.from_sequence`
 builds the same pair from chains of residue names, before any coordinates exist; every
-other way of making a model goes through :meth:`ModelContext.derive`.
+other way of making a model goes through :meth:`ModelContext.derive`, and a model that
+gains or loses atoms keeps its context and has
+:meth:`ModelContext.replace_atoms` swap the topology under it. The topology object is
+therefore the version of the atom set, and :func:`atom_set` hands it out as the key
+for anything built over a model's atoms.
 
 Mutable by design; prefer :meth:`ModelContext.copy` over editing in place.
 """
@@ -116,6 +120,30 @@ def check_hydrogen_policy(hydrogens: str, hydrogen_mode: str) -> None:
         )
 
 
+def atom_set(model) -> Optional["Topology"]:
+    """The object whose identity is the version of ``model``'s atom set.
+
+    A context's topology is replaced, never edited, on every change of the atoms
+    (:meth:`ModelContext.replace_atoms`, a load), while the model and the context
+    stay the same objects. State built over a model's atoms -- row indices, per-atom
+    tables, a mask of the cell -- is therefore keyed on it with
+    :class:`~torchref.utils.caching.IdentityKey`, and nobody who changes the atom
+    set has an invalidation to remember.
+
+    Parameters
+    ----------
+    model : Model
+        Any model. One without a single context (a collection of models) has no
+        one atom set and gives None.
+
+    Returns
+    -------
+    Topology or None
+        ``model.ctx.topology``, or None before a structure is loaded.
+    """
+    return getattr(getattr(model, "ctx", None), "topology", None)
+
+
 def _copy_links(links):
     """An independent copy of a reader's LINK records (a DataFrame or a sequence)."""
     if links is None:
@@ -203,6 +231,16 @@ class AtomValues:
 
     def __len__(self) -> int:
         return len(self.b)
+
+    def concat(self, other: "AtomValues") -> "AtomValues":
+        """These atoms' values followed by ``other``'s."""
+        return AtomValues(
+            xyz=np.concatenate([self.xyz, other.xyz]),
+            b=np.concatenate([self.b, other.b]),
+            u=np.concatenate([self.u, other.u]),
+            occupancy=np.concatenate([self.occupancy, other.occupancy]),
+            aniso=np.concatenate([self.aniso, other.aniso]),
+        )
 
     def gather(self, rows: np.ndarray) -> "AtomValues":
         """Values for the atoms ``rows`` names, in that order; rows may repeat."""
@@ -400,7 +438,7 @@ class ModelContext(DeviceMixin):
         )
         ctx.spacegroup = own_spacegroup(spacegroup, dtype, device)
         ctx.topology = Topology.from_table(pdb)
-        values = ctx._settle(AtomValues.from_table(pdb), dtype)
+        values, _ = ctx._settle(AtomValues.from_table(pdb), dtype)
         return ctx, values
 
     @classmethod
@@ -501,7 +539,7 @@ class ModelContext(DeviceMixin):
             occupancy=np.ones(n),
             aniso=np.zeros(n, dtype=bool),
         )
-        return ctx, ctx._settle(values, dtype)
+        return ctx, ctx._settle(values, dtype)[0]
 
     def derive(
         self, topology: "Topology", values: AtomValues, **overrides
@@ -541,28 +579,85 @@ class ModelContext(DeviceMixin):
             },
         )
         dtype = get_float_dtype() if self.cell is None else self.cell.dtype
-        return ctx, ctx._settle(values, dtype)
+        return ctx, ctx._settle(values, dtype)[0]
 
-    def _settle(self, values: AtomValues, dtype: torch.dtype) -> AtomValues:
-        """Apply the hydrogen policy to ``topology`` and ``values``; finish up."""
+    def replace_atoms(
+        self,
+        topology: "Topology",
+        values: AtomValues,
+        dtype: torch.dtype,
+        *,
+        complete_hydrogens: bool = True,
+    ) -> Tuple[AtomValues, np.ndarray]:
+        """Change this context's atom set in place.
+
+        The crystal, the links and every setting stay, and so does the object: the
+        structure-factor engines and the model hold this context by reference. Only
+        what describes the atoms is replaced -- the topology, the altloc groups and
+        the restraints, which are dropped and rebuilt on next access. The hydrogen
+        policy is applied to the new atoms as :meth:`derive` applies it.
+
+        Parameters
+        ----------
+        topology : Topology
+            Identity of the new atom set, node-only, e.g. from
+            :meth:`Topology.with_atoms <torchref.topology.topology.Topology.with_atoms>`
+            or ``without_atoms``.
+        values : AtomValues
+            Its starting values, row-aligned with ``topology``.
+        dtype : torch.dtype
+            Float dtype hydrogens are placed in.
+        complete_hydrogens : bool, default True
+            Under ``hydrogens="add"``, generate the hydrogens the new atom set lacks.
+            False leaves the set as given, for a removal that must not be undone.
+
+        Returns
+        -------
+        values : AtomValues
+            Row-aligned with the new :attr:`topology`.
+        rows : numpy.ndarray
+            Row of the ``topology`` passed in that each atom was settled from; a
+            generated hydrogen names its parent.
+        """
+        self.topology = topology
+        self.restraints = None
+        return self._settle(values, dtype, complete_hydrogens=complete_hydrogens)
+
+    def _settle(
+        self,
+        values: AtomValues,
+        dtype: torch.dtype,
+        *,
+        complete_hydrogens: bool = True,
+    ) -> Tuple[AtomValues, np.ndarray]:
+        """Apply the hydrogen policy to ``topology`` and ``values``; finish up.
+
+        Returns the settled values and, per settled atom, the row of the incoming
+        ``topology`` it came from (the parent, for a generated hydrogen).
+        """
+        rows = np.arange(len(values), dtype=np.int64)
         if self.hydrogens == "strip":
             keep = ~self.topology.atoms.is_hydrogen.cpu().numpy()
             if not keep.all():
                 rows = np.nonzero(keep)[0]
                 self.topology = self.topology.gather(rows)
                 values = values.gather(rows)
-        if self.hydrogens == "add":
-            values = self._add_missing_hydrogens(values, dtype)
-        if self.hydrogens != "keep":
+        if self.hydrogens == "add" and complete_hydrogens:
+            values, source = self._add_missing_hydrogens(values, dtype)
+            rows = rows[source]
+        if self.hydrogens != "keep" and complete_hydrogens:
             self.hydrogens_generated = self.hydrogens == "add"
         self.register_altlocs()
         self.initialized = True
-        return values
+        return values, rows
 
     def _add_missing_hydrogens(
         self, values: AtomValues, dtype: torch.dtype
-    ) -> AtomValues:
-        """Top up the hydrogens the atoms are missing; returns the extended values.
+    ) -> Tuple[AtomValues, np.ndarray]:
+        """Top up the hydrogens the atoms are missing.
+
+        Returns the extended values and the row of the incoming atoms each one was
+        gathered from (its parent, for a new hydrogen).
 
         Per parent, not per file: a structure deposited with some hydrogens gets the
         rest, because the plan only ever proposes a hydrogen the template names and the
@@ -585,7 +680,7 @@ class ModelContext(DeviceMixin):
                 "with cif_path / --cif."
             )
         if plan.n_hydrogens == 0:
-            return values
+            return values, np.arange(len(values), dtype=np.int64)
         optimise_free_torsions(plan, restraints.topology, xyz)
         self.topology, source, _, plan_rows = self.topology.with_hydrogens(plan)
         values = values.gather(source)
@@ -593,7 +688,7 @@ class ModelContext(DeviceMixin):
         values.u[plan_rows] = np.nan
         values.aniso[plan_rows] = False
         log.info(f"Generated {plan.n_hydrogens} hydrogens")
-        return values
+        return values, source
 
     @property
     def n_atoms(self) -> int:
@@ -1002,6 +1097,7 @@ class ModelContext(DeviceMixin):
 __all__ = [
     "ModelContext",
     "AtomValues",
+    "atom_set",
     "HYDROGEN_SOURCES",
     "HYDROGEN_MODES",
     "check_hydrogen_policy",

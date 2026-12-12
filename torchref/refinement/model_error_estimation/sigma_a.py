@@ -806,3 +806,65 @@ class SigmaAEstimator:
                 shells=sh,
             )
         return self._cache
+
+
+def sigma_a_from_data(
+    data,
+    f_calc_scaled: torch.Tensor,
+    *,
+    estimator: Optional[SigmaAEstimator] = None,
+    geometry: Optional[tuple] = None,
+    sigma_a_max: float = SIGMA_A_MAX,
+    shrink: Optional[bool] = None,
+) -> SigmaAEstimate:
+    """The free-set estimate for one dataset and its scaled model amplitudes.
+
+    The one place a dataset is unpacked into :meth:`SigmaAEstimator.get`'s arguments:
+    the ``sigma_A``-family x-ray targets and the sigma_A-weighted maps both come
+    through here, so a map is weighted by the estimate the likelihood is evaluated
+    with. ``sigma_obs`` is always passed; see :meth:`SigmaAEstimator.get` for what
+    that makes ``sigma_A`` mean.
+
+    Parameters
+    ----------
+    data : ReflectionData
+        Reflections with a free set, which the estimate is fitted on.
+    f_calc_scaled : torch.Tensor
+        Model amplitudes ``|F_calc|`` on ``data``'s scale, shape (N,), row-aligned
+        with ``data.hkl``.
+    estimator : SigmaAEstimator, optional
+        An estimator whose cache to read and fill. A cached estimate is returned as
+        it is, whatever ``f_calc_scaled`` holds now. A fresh one if None.
+    geometry : tuple of torch.Tensor, optional
+        ``(epsilon, d_star_sq)`` over ``data.hkl``, shape (N,) each, when the caller
+        has them cached; computed here if None.
+    sigma_a_max, shrink
+        The estimator's knobs, as in :class:`SigmaAConfig`, whose defaults apply.
+
+    Returns
+    -------
+    SigmaAEstimate
+        Every field detached and per reflection, shape (N,).
+    """
+    config = SigmaAConfig(sigma_a_max=sigma_a_max, shrink=shrink)
+    estimator = SigmaAEstimator() if estimator is None else estimator
+    dtype = f_calc_scaled.dtype
+    if geometry is None:
+        from torchref.base.reciprocal import get_scattering_vectors
+
+        epsilon = epsilon_from_hkl(data.hkl, getattr(data, "spacegroup", None))
+        s = get_scattering_vectors(data.hkl, data.cell)
+        geometry = (epsilon, torch.norm(s, dim=1) ** 2)
+    epsilon, d_star_sq = geometry
+    f_obs, sigma_obs = data.get_corrected_data()
+    return estimator.get(
+        f_obs.to(dtype).reshape(-1),
+        f_calc_scaled,
+        data.centric,
+        epsilon.to(dtype),
+        d_star_sq.to(dtype),
+        data.free.mask,
+        sigma_obs=sigma_obs.to(dtype).reshape(-1),
+        sigma_a_max=config.sigma_a_max,
+        shrink=config.shrink,
+    )

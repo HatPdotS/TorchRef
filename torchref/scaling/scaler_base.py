@@ -311,6 +311,15 @@ class ScalerBase(DeviceMixin, DebugMixin, nn.Module):
         self.solvent = solvent_model
         self._f_sol_raw = None  # Invalidate cached raw solvent SFs
 
+    def _solvent_is_current(self) -> bool:
+        """Whether the solvent model's mask describes the model's present atom set.
+
+        A solvent that keeps no mask (anything but a
+        :class:`~torchref.scaling.solvent.SolventModel`) has nothing to go stale.
+        """
+        check = getattr(self.solvent, "mask_is_current", None)
+        return check is None or check()
+
     def update_solvent(self) -> None:
         """Rebuild the solvent mask at the current coordinates and drop the cached ``F_sol``.
 
@@ -610,10 +619,11 @@ class ScalerBase(DeviceMixin, DebugMixin, nn.Module):
         f_sol_raw_local = f_sol_override
 
         if hasattr(self, "solvent") and self.solvent is not None:
-            # Lazily cache raw solvent SFs (FFT of mask) — only recomputed
-            # when invalidated via _f_sol_raw = None (e.g. after update_solvent)
+            # Lazily cache raw solvent SFs (FFT of mask): recomputed when invalidated
+            # via _f_sol_raw = None (e.g. after update_solvent), or when the model's
+            # atom set is no longer the one the mask was built over.
             if f_sol_raw_local is None:
-                if self._f_sol_raw is None:
+                if self._f_sol_raw is None or not self._solvent_is_current():
                     # The solvent mask is real density with no anomalous term, so
                     # F_sol(-h) is exactly conj(F_sol(h)) and evaluating on the
                     # canonical index already matches the canonical fcalc below.

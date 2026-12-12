@@ -15,7 +15,9 @@ import torch
 from torch import nn
 
 from torchref._logging import get_logger
+from torchref.model.context import atom_set
 from torchref.refinement.targets.base import ModelTarget
+from torchref.utils.caching import IdentityKey
 from torchref.utils.stats import (
     VERBOSITY_DEBUG,
     VERBOSITY_DETAILED,
@@ -166,10 +168,11 @@ class ForceFieldTarget(ModelTarget):
         # Ensure neural network is loaded
         self._ensure_nn_potential()
 
-        # Validate on first call
-        if not hasattr(self, '_validated'):
+        # Validate once per atom set: a model that gained or lost atoms is rechecked.
+        validated = getattr(self, "_validated_key", None)
+        if validated is None or not validated.matches(atom_set(self.model)):
             self._validate_hydrogens()
-            self._validated = True
+            self._validated_key = IdentityKey(atom_set(self.model))
 
         # Get coordinates and atomic numbers
         xyz = self.model.xyz()  # Shape: (n_atoms, 3)

@@ -1,15 +1,18 @@
 """
 Caching utilities for TorchRef modules.
 
-Provides ``ParameterFingerprint`` for lightweight parameter-change detection
-and ``CachedForwardMixin`` for automatic caching of ``forward()`` results
-with invalidation on parameter mutation or backward propagation.
+Provides ``ParameterFingerprint`` for lightweight parameter-change detection,
+``CachedForwardMixin`` for automatic caching of ``forward()`` results
+with invalidation on parameter mutation or backward propagation, and
+``IdentityKey`` for state derived from objects that are replaced rather than
+edited -- a model context's topology, its restraints.
 
 ``CachedForwardMixin`` can be switched off globally via ``torchref.config.caching`` /
 ``TORCHREF_CACHING=0``, or for a block via :func:`no_caching`. ``ParameterFingerprint`` is
 unaffected -- it is a standalone helper its users drive themselves.
 """
 
+import copy
 import weakref
 from contextlib import contextmanager
 
@@ -43,6 +46,51 @@ class ParameterFingerprint:
     def __bool__(self):
         """Non-empty, **not** "matches" -- use :meth:`matches` to compare."""
         return len(self._entries) > 0
+
+
+class IdentityKey:
+    """Cache key over objects compared by identity.
+
+    For state derived from objects that are replaced, never edited: a model
+    context's ``topology`` (the atom set) or its ``restraints`` (the restraint
+    lists). Whoever builds such state keeps ``IdentityKey(source)`` beside it and
+    rebuilds once :meth:`matches` is False, so there is no invalidation call for
+    the code that replaces the source to remember.
+
+    The objects are held weakly: a key does not keep a replaced topology alive, and
+    a key whose object is gone matches nothing. ``None`` is a valid member and
+    matches only ``None``. A key built from no objects matches nothing, and that
+    is what a pickled key comes back as. A deep copy keys the copies of its objects
+    made in the same ``deepcopy``, so state copied along with its source stays valid.
+
+    Parameters
+    ----------
+    *objects
+        The objects the state is built from, or None for one that is absent.
+    """
+
+    __slots__ = ("_refs",)
+
+    def __init__(self, *objects):
+        self._refs = tuple(None if o is None else weakref.ref(o) for o in objects)
+
+    def matches(self, *objects) -> bool:
+        """Whether ``objects`` are, in order, the objects this key was built from."""
+        if not self._refs or len(objects) != len(self._refs):
+            return False
+        return all(
+            o is None if ref is None else (o is not None and ref() is o)
+            for ref, o in zip(self._refs, objects)
+        )
+
+    def __deepcopy__(self, memo):
+        return IdentityKey(
+            *(None if ref is None else copy.deepcopy(ref(), memo) for ref in self._refs)
+        )
+
+    def __reduce__(self):
+        # Weak references do not pickle; the empty key makes the owner rebuild.
+        return (IdentityKey, ())
 
 
 class _TensorKey:
