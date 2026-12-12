@@ -16,8 +16,8 @@ import triton.language as tl
 from .._dispatch import dense, first_order_only
 from ..xray_ml_full import _gl_nodes
 
-_LOG_2 = float(math.log(2.0))
-_LOG_2PI = float(math.log(2.0 * math.pi))
+_LOG_2 = tl.constexpr(float(math.log(2.0)))
+_LOG_2PI = tl.constexpr(float(math.log(2.0 * math.pi)))
 
 
 @triton.jit

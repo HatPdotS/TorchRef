@@ -173,18 +173,19 @@ def acentric_nll(F_obs, sigma, Fc, Sigma, n_quad=None, n_sigma=None, li0=None):
     n_quad = N_QUAD if n_quad is None else n_quad
     n_sigma = N_SIGMA if n_sigma is None else n_sigma
     if li0 is None:
-        fused = try_fused_marginal_nll(
-            F_obs,
-            sigma,
-            Fc,
-            Sigma,
-            obs_power=1,
-            centric=False,
-            n_quad=n_quad,
-            n_sigma=n_sigma,
-        )
-        if fused is not None:
-            return fused
+        if not get_compile_targets():
+            fused = try_fused_marginal_nll(
+                F_obs,
+                sigma,
+                Fc,
+                Sigma,
+                obs_power=1,
+                centric=False,
+                n_quad=n_quad,
+                n_sigma=n_sigma,
+            )
+            if fused is not None:
+                return fused
         # dtype-ok: selects the reference log-Bessel for float64, not an allocation
         li0 = log_i0_exact if F_obs.dtype is torch.float64 else log_i0
 
