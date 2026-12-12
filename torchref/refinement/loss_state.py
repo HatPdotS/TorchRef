@@ -505,15 +505,49 @@ class LossState(DeviceMovementMixin):
         # pair list when atoms have drifted too far since the last
         # build). Targets that don't care inherit the no-op default
         # from ``Target.maintenance``.
-        for target in self.targets.values():
-            maint = getattr(target, "maintenance", None)
-            if callable(maint):
-                maint()
+        self.maintenance()
 
         if log:
             self.aggregate(log_values=True)
 
         return last_loss["val"]
+
+    def maintenance(self, *, prefix: Optional[str] = None) -> None:
+        """Run every registered target's ``maintenance()`` hook.
+
+        Called automatically at the end of :meth:`run`, and exposed for callers
+        driving :meth:`aggregate` from an external optimisation or sampling loop
+        so targets such as
+        :class:`~torchref.refinement.targets.geometry.NonBondedTarget` and
+        :class:`~torchref.refinement.targets.xray.SigmaAXrayTarget` can refresh
+        stale pair lists and error estimates.
+
+        Targets of the same class that share a single
+        :class:`~torchref.topology.restraints.Restraints` instance (for example,
+        ensemble members built on one shared ``ModelContext``) are maintained
+        once per shared restraint object per call so a shared pair list is not
+        rebuilt repeatedly against different conformers in the same pass.
+
+        Parameters
+        ----------
+        prefix : str, optional
+            When given, only targets whose registered key starts with
+            ``prefix`` (e.g. ``"geometry/"``) are maintained.
+        """
+        seen_restraints: Set[tuple] = set()
+        for name, target in self.targets.items():
+            if prefix is not None and not name.startswith(prefix):
+                continue
+            maint = getattr(target, "maintenance", None)
+            if not callable(maint):
+                continue
+            restraints = getattr(target, "restraints", None)
+            if restraints is not None:
+                key = (type(target), id(restraints))
+                if key in seen_restraints:
+                    continue
+                seen_restraints.add(key)
+            maint()
 
     def step(
         self, optimizer: torch.optim.Optimizer, *args, **kwargs
