@@ -11,6 +11,7 @@ from typing import Optional, TYPE_CHECKING
 import torch
 
 from torchref.io import ReflectionData
+from torchref.model.mixed_model import MixedModel
 from torchref.scaling.scaler_base import DEFAULT_SCALE_TARGET, ScalerBase
 from torchref.scaling.solvent import SolventModel
 from torchref.utils.device_resolution import resolve_device
@@ -32,8 +33,9 @@ class Scaler(ScalerBase):
 
     Parameters
     ----------
-    model : Model, optional
-        Model object for structure factor calculation.
+    model : Model or MixedModel, optional
+        Model object for structure factor calculation. A ``MixedModel`` gets one bulk
+        solvent per member, weighted by its current fractions on every evaluation.
     data : ReflectionData, optional
         ReflectionData object with observed data.
     nbins : int, default 20
@@ -57,7 +59,9 @@ class Scaler(ScalerBase):
     U : torch.nn.Parameter
         Anisotropic scaling parameters (created during ``initialize()``).
     solvent : SolventModel
-        Bulk-solvent model (created during ``initialize()``).
+        Bulk-solvent model (created during ``initialize()``). For a ``MixedModel``,
+        the first member's: its scale and falloff serve the whole mixture, but its
+        ``solvent_mask`` is that member's alone.
     cell, bins, s
         Cell parameters, per-reflection bin indices, and scattering
         vectors set up from the data.
@@ -188,10 +192,15 @@ class Scaler(ScalerBase):
         """
         Setup solvent model using internal model.
 
-        Creates a SolventModel using the internal model reference.
+        Creates a SolventModel using the internal model reference, or one per member
+        of a ``MixedModel``.
         """
         if self.model is None:
             raise RuntimeError("Model required for solvent setup")
+        if isinstance(self.model, MixedModel):
+            self._setup_component_solvents(self.model.models)
+            return
+        self._component_solvent_models = None
         self.solvent = SolventModel(
             self.model,
             device=self.device,
@@ -199,7 +208,13 @@ class Scaler(ScalerBase):
             k_solvent=0.35,
         )
         self.solvent.update_solvent()
-        self._f_sol_raw = None  # Invalidate cached raw solvent SFs
+        self._drop_solvent_cache()
+
+    def _get_f_sol_raw(self) -> torch.Tensor:
+        """The base's cached ``F_sol``, or a mixture's at its current fractions."""
+        if self._component_solvent_models:
+            return self.get_mixed_solvent_raw(self.model.fractions)
+        return super()._get_f_sol_raw()
 
     def refine_lbfgs(
         self,
@@ -251,10 +266,15 @@ class Scaler(ScalerBase):
 
         # A saved solvent state needs a SolventModel to load into.
         if solvent_state is not None and not hasattr(self, "solvent"):
-            if hasattr(self, "model") and self.model is not None:
+            if isinstance(self.model, MixedModel):
+                self.setup_solvent()
+            elif self.model is not None:
                 self.solvent = SolventModel(
                     model=self.model, device=self.device
                 )
 
         # Parent removes 'solvent' from state_dict before the strict key check.
-        return super().load_state_dict(state_dict, strict=strict)
+        result = super().load_state_dict(state_dict, strict=strict)
+        # The members' cached F_sol belong to the masks the load just replaced.
+        self._f_sol_raw_components = {}
+        return result

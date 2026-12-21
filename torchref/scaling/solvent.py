@@ -20,6 +20,7 @@ from torchref.utils.debug_utils import DebugMixin
 from torchref.utils.device_mixin import DeviceMixin
 from torchref.utils.device_resolution import resolve_device
 from torchref.model.context import atom_set
+from torchref.model.mixed_model import MixedModel
 from torchref.utils.caching import IdentityKey
 from torchref.utils.utils import ModuleReference
 
@@ -141,7 +142,9 @@ class SolventModel(DeviceMixin, DebugMixin, nn.Module):
         Parameters
         ----------
         model : ModelFT, optional
-            The atomic model used for structure factor calculations (optional for empty init).
+            The atomic model used for structure factor calculations (optional for empty
+            init). A ``MixedModel`` has one mask per member and raises ``TypeError``;
+            :class:`~torchref.scaling.scaler.Scaler` takes one and mixes the solvents.
         radius : float, default 1.1
             Probe radius in Angstroms for dilation (water radius).
         k_solvent : float, default 1.1
@@ -174,6 +177,11 @@ class SolventModel(DeviceMixin, DebugMixin, nn.Module):
             Device for tensor operations.
         """
         super(SolventModel, self).__init__()
+        if isinstance(model, MixedModel):
+            raise TypeError(
+                "SolventModel holds the mask of one model; pass the MixedModel to "
+                "Scaler, or build one SolventModel per member."
+            )
         if float_type is None:
             float_type = get_float_dtype()
         # Follow the model when no device is given: the global default would put

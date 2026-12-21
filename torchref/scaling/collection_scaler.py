@@ -9,7 +9,7 @@ combination at the same population fractions as the structural models.
 """
 
 import logging
-from typing import TYPE_CHECKING, Dict
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -23,7 +23,7 @@ from torchref.scaling.scaler_base import (
     ScalerBase,
     _u_penalty_target,
 )
-from torchref.scaling.solvent import SS_HALF_BOUNDS, SolventModel
+from torchref.scaling.solvent import SS_HALF_BOUNDS
 from torchref.utils.utils import ModuleReference
 
 if TYPE_CHECKING:
@@ -128,10 +128,7 @@ class CollectionScaler(ScalerBase):
         self._model_collection_ref = ModuleReference(model_collection)
 
         # Per-component solvent models (one per base model)
-        self._component_solvent_models: nn.ModuleList = nn.ModuleList()
-
-        # Cached raw solvent SFs per component index
-        self._f_sol_raw_components: Dict[int, torch.Tensor] = {}
+        self._component_solvent_models = nn.ModuleList()
 
     @property
     def _model_collection(self) -> "ModelCollection":
@@ -153,7 +150,7 @@ class CollectionScaler(ScalerBase):
             Self, for method chaining.
         """
         self._calc_initial_scale_joint()
-        self._setup_component_solvent_models()
+        self._setup_component_solvents(self._model_collection.base_models)
         self.setup_anisotropy_correction()
         return self
 
@@ -223,78 +220,6 @@ class CollectionScaler(ScalerBase):
             f"Joint initial scale from {n_pairs} data-model pairs "
             f"({self.nbins} bins)."
         )
-
-    # ------------------------------------------------------------------
-    # Component solvent models
-    # ------------------------------------------------------------------
-
-    def _setup_component_solvent_models(self):
-        """Create a SolventModel per base model; the first also becomes
-        ``self.solvent`` and owns the shared solvent parameters.
-        The rest contribute only their mask FFT and are frozen.
-        """
-        mc = self._model_collection
-        self._component_solvent_models = nn.ModuleList()
-        self._f_sol_raw_components = {}
-
-        for i, base_model in enumerate(mc.base_models):
-            sol = SolventModel(
-                base_model,
-                device=self.device,
-                radius=1.1,
-                k_solvent=0.35,
-            )
-            sol.update_solvent()
-            self._component_solvent_models.append(sol)
-
-            if i == 0:
-                # Primary solvent model — owns the shared learnable params
-                self.solvent = sol
-            else:
-                # Freeze non-primary solvent params (only mask FFT used)
-                for p in sol.parameters():
-                    p.requires_grad = False
-
-        # Invalidate any old cache
-        self._f_sol_raw = None
-        self._f_sol_raw_components = {}
-
-        log.info(
-            f"  Created {len(self._component_solvent_models)} component "
-            f"solvent models."
-        )
-
-    def _get_component_f_sol_raw(self, idx: int) -> torch.Tensor:
-        """Raw (un-damped) complex solvent SFs for component *idx*, cached."""
-        sol = self._component_solvent_models[idx]
-        if idx not in self._f_sol_raw_components or not sol.mask_is_current():
-            self._f_sol_raw_components[idx] = sol.get_rec_solvent(self.hkl)
-        return self._f_sol_raw_components[idx]
-
-    def get_mixed_solvent_raw(self, fractions: torch.Tensor) -> torch.Tensor:
-        """
-        Compute fraction-weighted raw solvent SFs.
-
-        ``f_sol_mixed = sum_i(w_i * f_sol_raw_i)``
-
-        Parameters
-        ----------
-        fractions : torch.Tensor
-            Population fractions, shape ``(n_base_models,)``.
-
-        Returns
-        -------
-        torch.Tensor
-            Mixed raw solvent structure factors (complex, un-damped).
-        """
-        f_sol_mixed = None
-        for i in range(len(self._component_solvent_models)):
-            f_raw = self._get_component_f_sol_raw(i)
-            contribution = fractions[i] * f_raw
-            f_sol_mixed = (
-                contribution if f_sol_mixed is None else f_sol_mixed + contribution
-            )
-        return f_sol_mixed
 
     # ------------------------------------------------------------------
     # Forward
@@ -643,27 +568,6 @@ class CollectionScaler(ScalerBase):
                 f"Joint solvent screening: k_sol={k_val:.4f}, "
                 f"d_half={d_half:.2f} A, NLL={best_loss:.4f}"
             )
-
-    # ------------------------------------------------------------------
-    # Solvent mask updates
-    # ------------------------------------------------------------------
-
-    def update_solvent(self):
-        """
-        Recompute solvent masks for all component models and drop the cached ``F_sol``.
-
-        Collection override of :meth:`~torchref.scaling.scaler_base.ScalerBase.update_solvent`
-        -- same contract, but every component has its own mask and cache entry.
-
-        Call this after structure refinement changes base-model coordinates.
-        """
-        self._f_sol_raw_components = {}
-        self._f_sol_raw = None
-
-        for sol in self._component_solvent_models:
-            sol.update_solvent()
-
-        log.info("  Updated all component solvent masks.")
 
     # ------------------------------------------------------------------
     # Convenience
