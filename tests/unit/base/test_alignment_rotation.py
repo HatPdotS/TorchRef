@@ -179,6 +179,75 @@ def test_rigid_motion_fit_and_projection(device):
 
 
 @pytest.mark.unit
+def test_so3_exp_float32_gradient_matches_float64_at_small_angles():
+    """No loss of precision between the Taylor branch and angles near one radian."""
+    axis = torch.tensor([0.36, -0.48, 0.8], dtype=torch.float64)
+    weight = torch.arange(9.0, dtype=torch.float64).reshape(3, 3) / 9.0
+
+    def gradient(theta, dtype):
+        omega = (axis * theta).to(dtype).requires_grad_(True)
+        (so3_exp(omega) * weight.to(dtype)).sum().backward()
+        return omega.grad.double()
+
+    for theta in (0.0, 5e-5, 1.1e-4, 3e-4, 1e-3, 1e-2, 0.1, 1.0):
+        error = gradient(theta, torch.float32) - gradient(theta, torch.float64)
+        assert error.abs().max() < 2e-6, theta
+
+
+@pytest.mark.unit
+def test_rotation_angle_gradient_is_finite_at_zero_and_pi():
+    """The cusps at 0 and pi do not poison a batch with NaN gradients."""
+    half_turn = torch.diag(torch.tensor([1.0, -1.0, -1.0]))
+    generic = so3_exp(torch.tensor([0.3, -0.2, 0.5]))
+    batch = torch.stack([torch.eye(3), half_turn, generic]).requires_grad_(True)
+    rotation_angle(batch).sum().backward()
+    assert torch.isfinite(batch.grad).all()
+    assert batch.grad[2].abs().max() > 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("weighted", [False, True])
+def test_kabsch_gradient_for_symmetric_points(weighted):
+    """A symmetric point set has equal singular values but a unique, smooth rotation."""
+    octahedron = torch.cat([torch.eye(3), -torch.eye(3)]).to(torch.float64) * 1.6
+    weights = torch.full((6,), 2.0, dtype=torch.float64) if weighted else None
+    rotation = so3_exp(torch.tensor([0.3, 0.4, -0.2], dtype=torch.float64))
+    for target in (octahedron, octahedron @ rotation.T + 1.0):
+        mobile = octahedron.clone().requires_grad_(True)
+        assert torch.autograd.gradcheck(
+            lambda m: kabsch(m, target, weights), (mobile,), eps=1e-6, atol=1e-6
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mirror", [False, True])
+def test_kabsch_gradient_for_generic_points(mirror):
+    """The rotation's gradient is exact, also where the reflection guard is active."""
+    gen = torch.Generator().manual_seed(2)
+    mobile = torch.randn(9, 3, generator=gen, dtype=torch.float64, requires_grad=True)
+    target = mobile.detach() + 0.1 * torch.randn(
+        9, 3, generator=gen, dtype=torch.float64
+    )
+    if mirror:
+        target = target * torch.tensor([1.0, 1.0, -1.0], dtype=torch.float64)
+    target.requires_grad_(True)
+    assert torch.autograd.gradcheck(kabsch, (mobile, target), eps=1e-6, atol=1e-6)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("n", [1, 2, 5])
+def test_kabsch_gradient_is_finite_where_the_rotation_is_undetermined(n):
+    """Collinear sets and a single point give a finite float32 gradient."""
+    direction = torch.tensor([0.3, 0.5, 0.8])
+    points = 40.0 + torch.arange(float(n))[:, None] * direction
+    mobile = points.clone().requires_grad_(True)
+    rotation, translation = kabsch(mobile, points)
+    (rotation.sum() + translation.sum()).backward()
+    assert torch.isfinite(mobile.grad).all()
+    assert mobile.grad.abs().max() < 1e3
+
+
+@pytest.mark.unit
 def test_atom_reductions_go_through_the_chunked_product(monkeypatch):
     """Sums over atoms use ``utils.matmul``, which is what keeps them right on M1/M2."""
     from torchref.base.alignment import rotation as module

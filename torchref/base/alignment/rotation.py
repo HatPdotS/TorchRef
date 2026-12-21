@@ -130,8 +130,10 @@ def so3_exp(omega: torch.Tensor) -> torch.Tensor:
     safe_sq = torch.where(small, torch.ones_like(theta_sq), theta_sq)
     safe = torch.sqrt(safe_sq)
     sin_term = torch.where(small, 1.0 - theta_sq / 6.0, torch.sin(safe) / safe)
+    # 2 sin^2(theta/2) for 1 - cos(theta), which cancels to nothing in float32 below
+    # theta ~ 3e-4 and takes the gradient with it.
     cos_term = torch.where(
-        small, 0.5 - theta_sq / 24.0, (1.0 - torch.cos(safe)) / safe_sq
+        small, 0.5 - theta_sq / 24.0, 2.0 * torch.sin(0.5 * safe) ** 2 / safe_sq
     )
     wx, wy, wz = omega.unbind(dim=-1)
     zero = torch.zeros_like(wx)
@@ -146,7 +148,8 @@ def rotation_angle(rotation: torch.Tensor) -> torch.Tensor:
     """Geodesic rotation angle in radians of each proper rotation matrix.
 
     Uses ``atan2(||vee(R - R^T)|| / 2, (tr(R) - 1) / 2)`` rather than ``arccos``
-    so small angles stay accurate in float32.
+    so small angles stay accurate in float32. The angle has a cusp at 0 and at
+    ``pi``; the gradient returned there is finite, with nothing from the sine term.
 
     Parameters
     ----------
@@ -162,7 +165,11 @@ def rotation_angle(rotation: torch.Tensor) -> torch.Tensor:
     vx = rotation[..., 2, 1] - rotation[..., 1, 2]
     vy = rotation[..., 0, 2] - rotation[..., 2, 0]
     vz = rotation[..., 1, 0] - rotation[..., 0, 1]
-    sin_theta = 0.5 * torch.sqrt((vx * vx + vy * vy + vz * vz).clamp(min=0.0))
+    sin_sq = vx * vx + vy * vy + vz * vz
+    zero = sin_sq == 0
+    # sqrt's backward divides by zero there, and where() propagates both branches.
+    root = torch.sqrt(torch.where(zero, torch.ones_like(sin_sq), sin_sq))
+    sin_theta = 0.5 * torch.where(zero, torch.zeros_like(root), root)
     return torch.atan2(sin_theta, cos_theta)
 
 
@@ -215,6 +222,11 @@ def kabsch(
     ValueError
         If point sets do not have matching ``(N, 3)`` shapes or weights have
         non-positive total mass.
+
+    Notes
+    -----
+    Differentiable once, not twice. Where the points leave the rotation undetermined
+    (collinear sets, a single point) the gradient omits the free directions.
     """
     if mobile.ndim != 2 or mobile.shape[-1] != 3 or target.shape != mobile.shape:
         raise ValueError(
@@ -249,13 +261,27 @@ def kabsch(
     # 3x3 SVD on CPU in float64: MPS lacks native SVD and float64, so move to
     # CPU before upcasting and downcast before moving back (autograd stays intact).
     cov64 = cov.cpu().to(dtype=torch.float64)  # dtype-ok: 3x3 SVD in f64 on CPU for conditioning and MPS
-    u, _, vh = torch.linalg.svd(cov64)
-    sign = torch.linalg.det(u @ vh).sign()
-    # det == 0 only for degenerate rank-deficient covariance; treat as +1.
-    sign = torch.where(sign == 0, torch.ones_like(sign), sign)
-    one = torch.ones((), dtype=cov64.dtype)
-    correction = torch.diag(torch.stack([one, one, sign]))
-    rotation = (u @ correction @ vh).to(dtype=out_dtype).to(device=out_device)
+    with torch.no_grad():
+        u, _, vh = torch.linalg.svd(cov64)
+        flip = torch.ones(3, dtype=cov64.dtype)
+        flip[2] = torch.linalg.det(u @ vh).sign()
+        best = (u * flip) @ vh
+        sym = best.T @ cov64
+        sym = 0.5 * (sym + sym.T)
+        stiffness = sym.trace() * torch.eye(3, dtype=cov64.dtype) - sym
+        compliance = torch.linalg.pinv(
+            stiffness, rtol=10 * torch.finfo(out_dtype).eps, hermitian=True
+        )
+    # The optimum's own first-order condition carries the gradient: best^T cov is
+    # symmetric there, and a change in cov turns the rotation by compliance @ torque.
+    # Backpropagating through the SVD instead gives NaN for equal singular values,
+    # which any symmetric point set has although its best rotation is unique.
+    skew = best.T @ cov64
+    torque = torch.stack(
+        [skew[2, 1] - skew[1, 2], skew[0, 2] - skew[2, 0], skew[1, 0] - skew[0, 1]]
+    )
+    rotation = best @ so3_exp(compliance @ torque)
+    rotation = rotation.to(dtype=out_dtype).to(device=out_device)
     translation = target_c - rotation @ mobile_c
     return rotation, translation
 
