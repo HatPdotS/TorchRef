@@ -13,7 +13,6 @@ mod pool;
 mod real;
 mod simd;
 mod sphere_splat;
-mod xray_ml;
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -44,6 +43,5 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(build_info, m)?)?;
     sphere_splat::register(m)?;
     frf::legendre_shell::register(m)?;
-    xray_ml::register(m)?;
     Ok(())
 }
