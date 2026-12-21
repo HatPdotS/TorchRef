@@ -21,7 +21,9 @@ import torch
 from torchref._logging import quiet
 from torchref.base.fourier.fft import fft
 from torchref.base.reciprocal.grid_operations import place_on_grid
+from torchref.model.context import atom_set
 from torchref.symmetry import SpaceGroup
+from torchref.utils.caching import IdentityKey
 from torchref.utils.stats import (
     VERBOSITY_DETAILED,
     VERBOSITY_STANDARD,
@@ -99,6 +101,7 @@ class RealSpaceTarget(DataTarget):
 
         # Caches (not registered as buffers since they're lazily computed)
         self._molecular_mask = None
+        self._molecular_mask_key = IdentityKey()
 
         # P1 expansion cache (ASU → P1 mapping)
         self._hkl_p1 = None
@@ -225,7 +228,6 @@ class RealSpaceTarget(DataTarget):
         """
         from torchref.scaling.solvent import SolventModel
 
-
         with torch.no_grad(), quiet():
             solvent = SolventModel(
                 model=self._model,
@@ -234,10 +236,14 @@ class RealSpaceTarget(DataTarget):
             )
             solvent_mask = solvent.get_solvent_mask()  # True = solvent
             self._molecular_mask = ~solvent_mask  # True = protein
+            self._molecular_mask_key = IdentityKey(atom_set(self._model))
 
     def _get_molecular_mask(self) -> torch.Tensor:
-        """Get molecular mask, building on first call."""
-        if self._molecular_mask is None:
+        """Get molecular mask, building it on first call and again once the model's
+        atom set is no longer the one it was built over."""
+        if self._molecular_mask is None or not self._molecular_mask_key.matches(
+            atom_set(self._model)
+        ):
             self._build_molecular_mask()
         return self._molecular_mask
 

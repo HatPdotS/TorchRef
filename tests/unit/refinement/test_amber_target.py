@@ -196,3 +196,38 @@ def test_partial_terminal_hydrogens_preserve_h1_alias(protein):
 def test_unknown_layout_is_refused(protein):
     with pytest.raises(ValueError, match="layout must be one of"):
         AmberTarget(model=protein, layout="supercell")
+
+
+def test_the_system_follows_the_atom_set():
+    """After the model loses or gains atoms the target builds its OpenMM system
+    again by itself: the energy is that of a target made over the edited model, and
+    the system has one particle per present atom."""
+    model = Model(device="cpu", hydrogens="add").load_pdb(TEST_PDB).strip_altlocs()
+    model.set_hydrogen_mode("riding")
+    target = AmberTarget(model=model)
+    first = target.adapter
+    assert target.adapter is first
+
+    model.remove_atoms("resname HOH")
+    energy = target.forward()
+    assert target.adapter is not first
+    assert target.adapter.n_particles == model.n_atoms
+    fresh = AmberTarget(model=model).forward()
+    assert energy.item() == pytest.approx(fresh.item(), rel=1e-6)
+
+    # The stripped model keeps the hydrogens it has, so the water brings its own.
+    water = {
+        "name": ["O", "H1", "H2"],
+        "element": ["O", "H", "H"],
+        "chain": ["W", "W", "W"],
+        "resseq": [1, 1, 1],
+        "resname": ["HOH", "HOH", "HOH"],
+        "is_hetatm": [True, True, True],
+    }
+    offsets = torch.tensor([[0.0, 0.0, 0.0], [0.757, 0.586, 0.0], [-0.757, 0.586, 0.0]])
+    oxygen = model.xyz().detach().mean(dim=0, keepdim=True) + 40.0
+    rebuilt = target.adapter
+    model.add_atoms(water, oxygen + offsets, b=30.0)
+    assert torch.isfinite(target.forward())
+    assert target.adapter is not rebuilt
+    assert target.adapter.n_particles == model.n_atoms
