@@ -15,6 +15,7 @@ Unreleased
 - Fixed float32 accuracy loss in the fast rotation function's spherical Bessel table near the zeros of ``j_0``: it normalises on ``j_0`` or ``j_1``, whichever is larger
 - Fixed ``fast_translation_function`` failing when the candidate's ``h_R`` is not on the default device
 - Added the intensity maximum-likelihood target ``--xray-mode ml_i``: the Rice model error of ``ml_full`` with the measurement error a Gaussian on the observed intensity, so negative intensities are fitted as measured and no French-Wilson amplitude enters the likelihood
+- ``ml_full`` and ``ml_i`` run fused float32 kernels on CUDA (Triton), MPS (Metal) and the CPU (Rust; needs a ``torchref-kernels`` release that has it, otherwise the eager form runs as before). They return first derivatives only: ``create_graph=True`` through these targets raises, and ``torchref.utils.use_portable()`` selects the eager form. ``TORCHREF_COMPILE_TARGETS`` now applies only where no fused kernel runs
 - Faster VDW pair-list builds for models with many alternates or with atoms spread over the cell: the search skips symmetry images out of reach of the model and pairs between different altlocs
 
 

@@ -37,7 +37,9 @@ declares which measured column it compares against (``spec.observable``).
 - ``ml_noalpha`` — as ``ml`` with the Luzzati mean coupling fixed at 1.
 - ``ml_full`` — full-form MLF: marginalises the unknown error-free amplitude
   instead of inflating the variance. Roughly 4× the cost.
-  ``TORCHREF_COMPILE_TARGETS=1`` compiles its kernels with ``torch.compile``;
+  On float32 it runs a fused kernel on CUDA, on MPS and, with a
+  ``torchref-kernels`` release that has it, on the CPU. Elsewhere
+  ``TORCHREF_COMPILE_TARGETS=1`` compiles the quadrature with ``torch.compile``;
   the first backward compile takes minutes, so this pays only on large datasets
   or long and repeated runs in one process. Pointing ``TORCHINDUCTOR_CACHE_DIR``
   at local disk lets later processes reuse the compiled code.
@@ -65,7 +67,12 @@ declares which measured column it compares against (``spec.observable``).
          \mathcal{N}(I_{obs};\, t^2,\, \sigma_I)\, dt,
 
   by quadrature for both parities. It is the one intensity row with a model-error
-  term, so the one that controls overfitting. It costs more than ``ml_full``.
+  term, so the one that controls overfitting. It costs more than ``ml_full``, and
+  runs on the same fused kernels.
+
+The fused kernels return first derivatives only: a ``create_graph=True`` backward
+through ``ml_full`` or ``ml_i`` raises. Evaluate the loss under
+``torchref.utils.use_portable()`` for a Hessian.
 
 Use an intensity row when the signal lives in the *quadratic* part of the data —
 a population variance, an activation second moment. :math:`F_{obs}` on a merged
