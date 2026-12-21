@@ -288,7 +288,7 @@ def _brute_force_length(frac, B, continuous):
 @pytest.mark.unit
 @pytest.mark.parametrize("sg_name, cell_params", _OBLIQUE)
 def test_pose_distance_is_the_shortest_image_in_oblique_cells(sg_name, cell_params):
-    """The centroid shift is the minimum over the whole lattice, not nearby cells only."""
+    """The centroid shift is the minimum over the whole lattice."""
     cpu = torch.device("cpu")
     cell = Cell(list(cell_params), device=cpu)
     sg = SpaceGroup(sg_name, device=cpu)
@@ -304,7 +304,8 @@ def test_pose_distance_is_the_shortest_image_in_oblique_cells(sg_name, cell_para
     rng = np.random.default_rng(1)
     for frac in rng.random((12, 3)):
         position = torch.tensor(B @ frac, dtype=eye.dtype)
-        _, dist = pose_distance(eye, torch.zeros_like(position), eye, position, cell, sg)
+        origin = torch.zeros_like(position)
+        _, dist = pose_distance(eye, origin, eye, position, cell, sg)
         expected = min(
             _brute_force_length(frac - t, B, continuous) for t in same_rotation
         )
@@ -316,7 +317,7 @@ def test_pose_distance_is_the_shortest_image_in_oblique_cells(sg_name, cell_para
 def test_equivalent_poses_reach_the_nearest_image_in_oblique_cells(
     sg_name, cell_params
 ):
-    """Each pose has the smallest centroid distance, through an integer cell translation."""
+    """Each pose is the nearest one, reached by an integer cell translation."""
     cpu = torch.device("cpu")
     cell = Cell(list(cell_params), device=cpu)
     sg = SpaceGroup(sg_name, device=cpu)
@@ -348,7 +349,7 @@ def test_equivalent_poses_reach_the_nearest_image_in_oblique_cells(
 
 @pytest.mark.unit
 def test_poses_are_consistent_in_a_cell_rounded_off_its_symmetry():
-    """The centroid lands on the fractional operation's image although B R B^-1 is not rigid."""
+    """The centroid lands on the image the fractional operation gives."""
     cpu = torch.device("cpu")
     cell = Cell([120.0, 120.2, 80.0, 90.0, 90.0, 120.0], device=cpu)
     sg = SpaceGroup("P 31 2 1", device=cpu)
