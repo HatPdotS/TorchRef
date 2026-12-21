@@ -2,7 +2,8 @@
 
 Pinned on 6JZA (P6_2, law k,h,-l): at ``a = 0`` the output is the untwinned scaler's,
 bit for bit; at ``a > 0`` its squared modulus is the twin mixture of the per-domain
-intensities and its phase is domain 1's; batched input works; a reflection subset, a
+intensities and its phase is domain 1's, down to ``F = 0``, where the gradient of the
+modulus stays that of the exact mixture; batched input works; a reflection subset, a
 forward before ``set_twin`` and a fraction outside ``[0, 0.5]`` are refused; the law and
 fraction survive a state round trip; and conversion keeps the object, so a target
 holding the scaler sees the twin.
@@ -55,11 +56,58 @@ def test_mixture_and_phase(scaler, model_data):
         F_u, F_t = scaler.untwinned(fcalc), scaler(fcalc)
     I_u = F_u.abs() ** 2
     expected = twin_mix(I_u, idx, 0.3)
-    strong = I_u > 0.1 * I_u.mean()
-    torch.testing.assert_close(
-        F_t.abs()[strong] ** 2, expected[strong], rtol=3e-5, atol=0
-    )
-    torch.testing.assert_close(torch.angle(F_t[strong]), torch.angle(F_u[strong]))
+    torch.testing.assert_close(F_t.abs() ** 2, expected, rtol=1e-5, atol=0)
+    cross = F_t * F_u.conj()
+    assert float((cross.imag.abs() / cross.abs()).max()) < 1e-5
+    assert bool((cross.real > 0).all())
+
+
+def _exact_modulus_gradient(F, idx, a, w):
+    """``|F_twinned|`` and ``d sum(w |F_twinned|) / dF`` in closed form, in float64."""
+    F, w, idx = F.detach().cpu().to(torch.complex128), w.cpu().double(), idx.cpu()
+    amp = torch.sqrt((1 - a) * F.abs() ** 2 + a * F[idx].abs() ** 2)
+    inv = torch.where(amp > 0, 1.0 / amp, torch.zeros_like(amp))
+    # idx is an involution, so the row that reads F as its mate is idx itself.
+    return amp, F * ((1 - a) * w * inv + a * (w * inv)[idx])
+
+
+@pytest.mark.parametrize("centric", [False, True])
+def test_weak_reflection_with_a_strong_mate(scaler, centric):
+    """From the mean amplitude down to exactly 0 against an ordinary mate, the modulus
+    and its gradient are those of the exact mixture, in float32."""
+    a = 0.35
+    # Fake a list of pairs (i, n - 1 - i) in place of the data's own.
+    n = len(TwinScaler.convert(scaler).set_twin(LAW, a).index)
+    idx = torch.arange(n - 1, -1, -1, device=scaler.twin_index.device)
+    scaler.twin_index = idx.to(scaler.twin_index.dtype)
+    g = torch.Generator().manual_seed(0)
+    re, im = (100.0 * torch.randn(2, n, generator=g)).unbind()
+    F = torch.complex(re, torch.zeros_like(im) if centric else im)
+    F[: n // 2] *= torch.logspace(0, -12, n // 2)
+    F[3] = 0.0
+    F[5] = F[n - 1 - 5] = 0.0
+    F = F.to(idx.device).requires_grad_(True)
+    w = torch.randn(n, generator=g).to(idx.device)
+
+    out = scaler._twin(F)
+    (grad,) = torch.autograd.grad((w * out.abs()).sum(), F)
+    amp, exact = _exact_modulus_gradient(F, idx, a, w)
+    out, grad = out.detach().cpu(), grad.cpu()
+    torch.testing.assert_close(out.abs().double(), amp, rtol=1e-6, atol=0)
+    assert float((grad - exact).abs().max()) < 2e-3
+    assert out[3] == out[3].abs() and grad[3] == 0
+    assert out[5] == 0 and grad[5] == 0
+
+
+def test_phase_derivative_reaches_complex_consumers():
+    """A loss on the complex output differentiates the phase as well as the modulus."""
+    s = TwinScaler()
+    s.twin_index = torch.tensor([3, 2, 1, 0, 4])
+    s.set_twin_fraction(0.3)
+    g = torch.Generator().manual_seed(1)
+    F = torch.randn(5, 2, generator=g, dtype=torch.float64)
+    F = torch.view_as_complex(F).requires_grad_(True)
+    assert torch.autograd.gradcheck(s._twin, (F,))
 
 
 def test_batched_input(scaler, model_data):

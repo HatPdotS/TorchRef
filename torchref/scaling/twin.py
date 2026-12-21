@@ -38,11 +38,11 @@ __all__ = ["TwinScaler", "CollectionTwinScaler", "prepare_twinned_data"]
 class _TwinMixin:
     """Twin mixture on top of a scaler's ``forward``; see the module docstring."""
 
-    #: Floor, relative to each row's mean intensity, added to both intensities in the
-    #: amplitude ratio of :meth:`_twin`, so the ratio is finite and differentiable at
-    #: ``F = 0``. The predicted intensity is off by a relative ``1e-6 <I> / I(h)``:
-    #: 1e-5 for a reflection at a tenth of the mean.
-    _REL_FLOOR = 1e-6
+    #: Below this ``|F| / |F_twinned|`` the phase factor of :meth:`_twin` is held constant
+    #: in the backward pass. Its derivative grows as ``|F_twinned| / |F|``: a loss of the
+    #: modulus alone, where it cancels, would be left with a float32 residue of
+    #: ``1e-7 / 1e-3`` at this ratio and of order 1 four decades below.
+    _MIN_PHASE_RATIO = 1e-3
 
     twin_law = None
     twin_fraction = 0.0
@@ -108,7 +108,13 @@ class _TwinMixin:
         self.twin_fraction = float(twin_fraction)
 
     def _twin(self, F: torch.Tensor) -> torch.Tensor:
-        """``F`` rescaled so that ``|F|**2`` is the twin-mixed intensity; phase kept."""
+        """The root of the twin-mixed ``|F|**2``, carried on the phase of ``F``.
+
+        ``F`` itself at ``a = 0``. Where ``F = 0`` the domain has no phase and the output
+        takes phase 0; its modulus is ``sqrt(a) |F(T h)|``, and the gradient of the
+        modulus is finite, 0 in ``F(h)``. Where both domains vanish output and gradient
+        are 0.
+        """
         if getattr(self, "twin_index", None) is None:
             raise RuntimeError(
                 f"{type(self).__name__}: call set_twin() before forward()"
@@ -118,10 +124,20 @@ class _TwinMixin:
                 f"a twin scaler needs the full reflection list ({len(self.twin_index)} "
                 f"rows), got {F.shape[-1]}: the mixture gathers each reflection's mate"
             )
+        if self.twin_fraction == 0.0:
+            return F
         I = (F * F.conj()).real if F.is_complex() else F * F
-        floor = self._REL_FLOOR * I.detach().mean(dim=-1, keepdim=True)
         mixed = twin_mix(I, self.twin_index, self.twin_fraction)
-        return F * torch.sqrt((mixed + floor) / (I + floor))
+        # sqrt has no derivative at 0, and torch.where would let its NaN through.
+        lit = mixed > 0
+        amplitude = torch.sqrt(torch.where(lit, mixed, torch.ones_like(mixed))) * lit
+
+        modulus = F.abs()
+        weak = modulus <= self._MIN_PHASE_RATIO * amplitude.detach()
+        safe = torch.where(weak, torch.ones_like(modulus), modulus)
+        fixed = F.detach() / torch.where(modulus > 0, modulus, 1.0).detach()
+        fixed = torch.where(modulus > 0, fixed, torch.ones_like(fixed))
+        return amplitude * torch.where(weak, fixed, F / safe)
 
     def forward(self, fcalc: torch.Tensor, f_sol_override=None) -> torch.Tensor:
         """The base scaler's output, twin-mixed (see :meth:`_twin`)."""
