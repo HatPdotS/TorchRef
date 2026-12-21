@@ -132,8 +132,8 @@ untwinned R of another therefore says nothing about which model is better. To co
 models, score both with the same twin-aware program and the same free set (for example
 REFMAC with ``TWIN``). Scored that way on the AlphaFold-start benchmark, models refined
 with ``ml_i_twin`` and with untwinned ``ml`` were equally good, also on the twinned
-crystals: what twin refinement gives is correct statistics, R-factors and maps for
-twinned data, not a better model.
+crystals: what twin refinement gives is correct statistics and R-factors for twinned
+data, not a better model. The maps are not detwinned; see `Limitations`_.
 
 ``torchref.uniform-rfree --twin-law`` gives every twin pair of a new set one flag,
 keeping the free fraction, and closes an inherited set.
@@ -159,3 +159,27 @@ Limitations
 * Two domains, one twin law.
 * Friedel-merged data only.
 * Laws that are fractional in the data's setting (some centred cells) are refused.
+* **Maps are not detwinned.** ``F-obs`` is written as measured and ``F-model`` is the
+  twinned amplitude :math:`|F_{tw}| = \sqrt{(1-a)|F(h)|^2 + a|F(Th)|^2}`, so the
+  coefficients of ``refined.mtz`` (and of ``dark-sf.mtz`` and ``light-sf.mtz`` from
+  ``torchref.difference-refine``) are
+
+  .. math::
+
+     \mathrm{FWT} = (2 F_{obs} - |F_{tw}|)\, e^{i\varphi(h)}, \qquad
+     \mathrm{DELFWT} = (F_{obs} - |F_{tw}|)\, e^{i\varphi(h)},
+
+  twinned amplitudes on the phases :math:`\varphi(h)` of the first domain's model.
+  Both amplitudes are twinned alike, so ``DELFWT`` vanishes for a perfect model; for an
+  imperfect one it mixes the errors at ``h`` and at ``Th``. A missing atom shows up
+  weakened, at worst to about ``1 - a`` of its untwinned height, over noise from the
+  mate. ``FWT`` is not an estimate of :math:`F(h)` even for a perfect model, where its
+  amplitude is :math:`|F_{tw}|`: the first domain's structure is in the phases, and the
+  mate's intensity adds noise that grows with ``a``. At ``a = 0.5`` the amplitudes at
+  ``h`` and ``Th`` are equal. ``Map``, ``ModelFT.pick_waters`` and ``ModelFT.solvate``
+  use the same amplitudes when given a twin scaler; without a scaler they fit an
+  untwinned one.
+* The difference map of ``torchref.difference-refine`` (``DELFWT``, ``dF``) and its
+  extrapolated amplitudes (``FWT``, ``FEXT``) are likewise built from the twinned
+  observed amplitudes. Its phases and ``Fc_dark`` come from a dark-only scale fit that
+  knows nothing of the twin.
