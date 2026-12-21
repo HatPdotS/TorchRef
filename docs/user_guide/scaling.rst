@@ -87,6 +87,22 @@ to ``SS_HALF_BOUNDS`` / ``N_EXP_BOUNDS``.
 PDB ``REMARK 3`` and mmCIF carry a single solvent B, which this form does not have;
 ``SolventModel.b_solvent_equivalent`` back-fits one from the curve for deposition.
 
+Without a mask
+~~~~~~~~~~~~~~
+
+``BabinetScaler`` needs only :math:`F_{calc}`. It models the solvent as a factor on it,
+
+.. math::
+
+   1 - k_{sol} \exp\!\left( -B_{sol}\, s^2 \right),
+   \qquad s = \sin\theta/\lambda
+
+with ``k_babinet()`` and ``b_babinet()`` bounded by ``K_BABINET_BOUNDS`` and
+``B_BABINET_BOUNDS``. This :math:`k_{sol}` is the ratio of solvent to macromolecular
+density, typically 0.7 to 1 with :math:`B_{sol}` of a few hundred Å\ :sup:`2`; it is not
+the mask model's :math:`k_s`. The two describe the same solvent, so ``BabinetScaler``
+refuses a ``SolventModel``.
+
 Anisotropic Scaling
 -------------------
 
