@@ -1,7 +1,7 @@
 """Planarity restraint on the deviation of each atom from its best-fit plane."""
 
 import torch
-from typing import TYPE_CHECKING, Dict
+from typing import TYPE_CHECKING, Dict, List, Tuple
 
 from torchref.utils.stats import (
     VERBOSITY_DEBUG,
@@ -14,6 +14,7 @@ from .base import GeometryTarget
 
 if TYPE_CHECKING:
     from torchref.model.model import Model
+    from torchref.topology.restraints import Restraints
 
 
 def _plane_normals(centered: torch.Tensor) -> torch.Tensor:
@@ -26,6 +27,20 @@ def _plane_normals(centered: torch.Tensor) -> torch.Tensor:
     """
     _U, _S, Vh = torch.linalg.svd(centered.detach(), full_matrices=False)
     return Vh[:, -1, :]
+
+
+def _plane_groups(
+    restraints: "Restraints",
+) -> List[Tuple[torch.Tensor, torch.Tensor]]:
+    """``(indices, sigmas)`` of each plane-size bucket, without the planes of three or
+    fewer atoms, which are coplanar by construction."""
+    groups = []
+    for plane_data in restraints.restraints.get("plane", {}).values():
+        indices = plane_data.get("indices")
+        if indices is None or len(indices) == 0 or indices.shape[1] <= 3:
+            continue
+        groups.append((indices, plane_data.get("sigmas")))
+    return groups
 
 
 class PlanarityTarget(GeometryTarget):
@@ -52,20 +67,7 @@ class PlanarityTarget(GeometryTarget):
         from torchref.base.targets.planarity import planarity_math
         xyz = self.model.xyz()
 
-        if "plane" not in self.restraints.restraints:
-            return xyz.new_zeros(())
-
-        # Bucketed by plane size, skipping 3-atom planes: zero signal by construction.
-        plane_groups = []
-        for _key, plane_data in self.restraints.restraints["plane"].items():
-            indices = plane_data.get("indices")
-            sigmas = plane_data.get("sigmas")
-            if indices is None or len(indices) == 0:
-                continue
-            if indices.shape[1] <= 3:
-                continue
-            plane_groups.append((indices, sigmas))
-
+        plane_groups = _plane_groups(self.restraints)
         if not plane_groups:
             return xyz.new_zeros(())
         return planarity_math(xyz, plane_groups)

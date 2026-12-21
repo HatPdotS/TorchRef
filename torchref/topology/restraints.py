@@ -26,7 +26,7 @@ longer depends on coordinates at all, and can be built before any exist.
 
 import logging
 import math
-from typing import Optional
+from typing import Dict, Optional
 
 import numpy as np
 import pandas as pd
@@ -993,7 +993,9 @@ class Restraints(DeviceMixin, DebugMixin, Module):
             # All periods are 0 or 1, simple wrapping
             return torch.remainder(diff_rad + torch.pi, 2.0 * torch.pi) - torch.pi
 
-    def torsion_deviations_with_sigmas(self, xyz: torch.Tensor):
+    def torsion_deviations_with_sigmas(
+        self, xyz: torch.Tensor, group: Optional[Dict[str, torch.Tensor]] = None
+    ):
         """
         Compute torsion deviations (wrapped for periodicity) and sigmas.
 
@@ -1001,6 +1003,10 @@ class Restraints(DeviceMixin, DebugMixin, Module):
         ----------
         xyz : torch.Tensor
             Cartesian coordinates in Å, shape (n_atoms, 3).
+        group : dict of str to torch.Tensor, optional
+            Torsion group to evaluate, with ``indices``, ``references``, ``sigmas``
+            and ``periods``. Its periods must not exceed the largest one in this
+            object's own torsions. Default: the torsion ``all`` group.
 
         Returns
         -------
@@ -1010,7 +1016,8 @@ class Restraints(DeviceMixin, DebugMixin, Module):
         sigmas_deg : torch.Tensor
             Standard deviations in degrees (for von Mises NLL).
         """
-        group = self.restraints.get("torsion", {}).get("all")
+        if group is None:
+            group = self.restraints.get("torsion", {}).get("all")
         if group is None:
             return xyz.new_zeros(0), xyz.new_zeros(0)
 

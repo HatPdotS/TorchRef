@@ -1,45 +1,45 @@
-"""Vectorized geometry-restraint NLL evaluation over coordinate ensembles.
+"""Geometry-restraint NLL of a batch of conformers.
 
-Evaluates TorchRef's stereochemical restraints (bonds, angles, chirals,
-unimodal torsions, peptide omega cis/trans mixtures, and planes) across a
-batch of ``B`` conformers sharing one :class:`~torchref.topology.restraints.Restraints`
-object in a single call per restraint type. Tiling the restraint index tables
-across members lets CUDA float32 inputs dispatch once to the Triton kernels
-instead of launching ``B`` separate passes.
+Evaluates the bond, angle, chiral, torsion, omega and plane terms for ``B`` conformers
+that share one :class:`~torchref.topology.restraints.Restraints`, for loops that hold
+coordinates as a ``(B, n_atoms, 3)`` tensor rather than as ``B`` models. The conformers
+are laid end to end as one structure of ``B * n_atoms`` atoms and the restraint indices
+tiled to match, so each term is one kernel call through the code the targets use.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, Union
+from typing import TYPE_CHECKING, Dict, Optional, Union
 
 import torch
 
-from torchref.base.targets._common import DEG2RAD, torsions_from_xyz
-from torchref.base.targets._dispatch import use_triton
-from torchref.base.targets.angle import angle_math
 from torchref.base.targets.bond import bond_math
 from torchref.base.targets.chiral import chiral_math
 from torchref.base.targets.planarity import planarity_math
 from torchref.base.targets.torsion import torsion_omega_math
-from torchref.refinement.targets.geometry.torsions import _von_mises_nll
+
+from .angles import _angle_nll
+from .base import _restraint_group
+from .planarity import _plane_groups
+from .torsions import _unimodal_torsion_nll
 
 if TYPE_CHECKING:
     from torchref.topology.restraints import Restraints
 
 
 def _tile_indices(indices: torch.Tensor, batch: int, n_atoms: int) -> torch.Tensor:
-    """Replicate ``(M, k)`` atom indices across ``batch`` conformers with ``b * n_atoms`` offsets."""
-    if batch == 1:
-        return indices
-    offsets = (
-        torch.arange(batch, dtype=indices.dtype, device=indices.device) * n_atoms
-    ).view(batch, 1, 1)
-    return (indices.unsqueeze(0) + offsets).reshape(-1, indices.shape[1])
+    """Repeat ``(M, k)`` atom indices for each conformer ``b``, offset by
+    ``b * n_atoms``."""
+    offsets = n_atoms * torch.arange(batch, dtype=indices.dtype, device=indices.device)
+    return (indices + offsets.view(batch, 1, 1)).flatten(0, 1)
 
 
-def _repeat_1d(tensor: torch.Tensor, batch: int) -> torch.Tensor:
-    """Repeat a 1-D restraint parameter tensor ``batch`` times without copying when ``batch == 1``."""
-    return tensor if batch == 1 else tensor.repeat(batch)
+def _tile_values(values: torch.Tensor, batch: int, xyz: torch.Tensor) -> torch.Tensor:
+    """Repeat per-restraint values for each conformer, floats in the dtype of ``xyz``
+    because the Triton kernels read every float input as float32 without checking."""
+    if values.is_floating_point():
+        values = values.to(xyz.dtype)
+    return values.repeat(batch, *[1] * (values.ndim - 1))
 
 
 def batched_geometry_nll(
@@ -52,163 +52,116 @@ def batched_geometry_nll(
     w_cis_general: float = 0.0005,
     return_components: bool = False,
 ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
-    """Summed stereochemical restraint NLL over a single structure or conformer batch.
+    """Compute the stereochemical restraint NLL summed over a batch of conformers.
 
-    Matches the sum of :class:`BondTarget`, :class:`AngleTarget`,
-    :class:`ChiralTarget`, :class:`TorsionTarget`, and :class:`PlanarityTarget`
-    evaluated on every conformer in ``xyz``, while tiling indices so each
-    restraint family runs in one vectorized/Triton pass. Non-bonded and
-    Ramachandran terms are excluded (non-bonded pair lists are pose-dependent
-    in the crystal).
+    Equals the sum over conformers of :class:`BondTarget`, :class:`AngleTarget`,
+    :class:`ChiralTarget`, :class:`TorsionTarget` and :class:`PlanarityTarget`, all
+    unweighted. The non-bonded terms (:class:`NonBondedTarget`,
+    :class:`NonBondedHTarget`) are left out because their pair list depends on the
+    conformer; the Ramachandran term is left out too.
 
     Parameters
     ----------
     restraints : Restraints
-        Prebuilt restraint set matching the atom ordering of ``xyz``.
+        Built restraints of the atoms in ``xyz``. Kept on another device than ``xyz``,
+        they are copied across on every call.
     xyz : torch.Tensor
-        Cartesian coordinates in Å, shape ``(n_atoms, 3)`` or
-        ``(batch, n_atoms, 3)``. Gradients flow cleanly back to ``xyz``.
+        Cartesian coordinates in Å, shape ``(n_atoms, 3)`` or ``(batch, n_atoms, 3)``,
+        in the atom order of ``restraints``.
     include_torsions : bool, default True
-        Include intra-residue and disulfide unimodal von Mises torsion NLL.
+        Include the unimodal torsion term: intra-residue, disulfide and C-beta
+        dihedrals.
     include_omega : bool, default True
-        Include peptide-bond omega cis/trans von Mises mixture NLL.
+        Include the cis/trans mixture term of the peptide omega angles.
     w_cis_proline : float, default 0.05
-        Prior weight for cis conformation at pre-proline peptide bonds.
+        Prior weight of the cis conformation at pre-proline peptide bonds. The default
+        is that of :class:`TorsionTarget`.
     w_cis_general : float, default 0.0005
-        Prior weight for cis conformation at non-proline peptide bonds.
+        Prior weight of the cis conformation at all other peptide bonds. The default is
+        that of :class:`TorsionTarget`.
     return_components : bool, default False
-        If True, return a dict mapping ``"bond"``, ``"angle"``, ``"chiral"``,
-        ``"torsion"``, ``"omega"``, ``"planarity"``, and ``"total"`` to their
-        scalar NLL tensors; otherwise return only the scalar total.
+        Return the separate terms instead of only their total.
 
     Returns
     -------
     torch.Tensor or dict of str to torch.Tensor
-        Scalar summed NLL across all conformers and active restraint families,
-        or the component dictionary when ``return_components=True``.
+        Scalar NLL summed over conformers and terms, or a dict of scalars with keys
+        ``"bond"``, ``"angle"``, ``"chiral"``, ``"torsion"``, ``"omega"``,
+        ``"planarity"`` and ``"total"``. A term that is switched off, or that the
+        structure has no restraints for, is 0.
 
     Raises
     ------
     ValueError
-        If ``xyz`` does not have shape ``(n_atoms, 3)`` or
-        ``(batch, n_atoms, 3)``.
+        If ``xyz`` has another shape, or another number of atoms than ``restraints``.
     """
-    if xyz.ndim == 2 and xyz.shape[-1] == 3:
-        batch, n_atoms = 1, int(xyz.shape[0])
-        flat = xyz.contiguous()
-    elif xyz.ndim == 3 and xyz.shape[-1] == 3:
-        batch, n_atoms = int(xyz.shape[0]), int(xyz.shape[1])
-        flat = xyz.reshape(batch * n_atoms, 3).contiguous()
-    else:
+    if xyz.ndim not in (2, 3) or xyz.shape[-1] != 3:
         raise ValueError(
-            f"xyz must have shape (n_atoms, 3) or (batch, n_atoms, 3), got {tuple(xyz.shape)}"
+            "xyz must have shape (n_atoms, 3) or (batch, n_atoms, 3), "
+            f"got {tuple(xyz.shape)}"
         )
-
-    device = flat.device
-    dtype = flat.dtype
-    zero = flat.new_zeros(())
-    rdict = restraints.restraints
-
-    # --- Bonds ---
-    bond = rdict.get("bond", {}).get("all")
-    if bond is not None and len(bond["indices"]) > 0:
-        idx = _tile_indices(bond["indices"].to(device=device), batch, n_atoms)
-        refs = _repeat_1d(bond["references"].to(device=device, dtype=dtype), batch)
-        sigmas = _repeat_1d(bond["sigmas"].to(device=device, dtype=dtype), batch)
-        bond_loss = bond_math(flat, idx, refs, sigmas)
-    else:
-        bond_loss = zero
-
-    # --- Angles (stored in degrees; angle_math works in radians) ---
-    angle = rdict.get("angle", {}).get("all")
-    if angle is not None and len(angle["indices"]) > 0:
-        idx = _tile_indices(angle["indices"].to(device=device), batch, n_atoms)
-        refs = _repeat_1d(angle["references"].to(device=device, dtype=dtype) * DEG2RAD, batch)
-        sigmas = _repeat_1d(angle["sigmas"].to(device=device, dtype=dtype) * DEG2RAD, batch)
-        angle_loss = angle_math(flat, idx, refs, sigmas)
-    else:
-        angle_loss = zero
-
-    # --- Chirals ---
-    chiral = rdict.get("chiral")
-    if chiral is not None and "indices" in chiral and len(chiral["indices"]) > 0:
-        idx = _tile_indices(chiral["indices"].to(device=device), batch, n_atoms)
-        vols = _repeat_1d(chiral["ideal_volumes"].to(device=device, dtype=dtype), batch)
-        sigmas = _repeat_1d(chiral["sigmas"].to(device=device, dtype=dtype), batch)
-        chiral_loss = chiral_math(flat, idx, vols, sigmas)
-    else:
-        chiral_loss = zero
-
-    # --- Unimodal torsions ---
-    torsion = rdict.get("torsion", {}).get("all") if include_torsions else None
-    if torsion is not None and len(torsion["indices"]) > 0:
-        idx = _tile_indices(torsion["indices"].to(device=device), batch, n_atoms)
-        refs = _repeat_1d(torsion["references"].to(device=device, dtype=dtype), batch)
-        sigmas = _repeat_1d(torsion["sigmas"].to(device=device, dtype=dtype), batch)
-        periods = _repeat_1d(torsion["periods"].to(device=device), batch)
-        if use_triton(flat):
-            from torchref.base.targets.triton.torsion import (
-                torsion_unimodal_full_math_triton,
-            )
-
-            torsion_loss = torsion_unimodal_full_math_triton(
-                flat, idx, refs, sigmas, periods
-            )
-        else:
-            calc_deg = torsions_from_xyz(flat, idx)
-            diff_rad = (calc_deg - refs) * DEG2RAD
-            wrapped = restraints._wrap_torsion_periodicity(diff_rad, periods)
-            torsion_loss = _von_mises_nll(wrapped, sigmas).sum()
-    else:
-        torsion_loss = zero
-
-    # --- Peptide omega cis/trans mixture ---
-    omega = rdict.get("torsion", {}).get("omega") if include_omega else None
-    if omega is not None and len(omega["indices"]) > 0:
-        idx = _tile_indices(omega["indices"].to(device=device), batch, n_atoms)
-        sigmas = _repeat_1d(omega["sigmas"].to(device=device, dtype=dtype), batch)
-        is_proline = _repeat_1d(omega["is_proline"].to(device=device), batch)
-        omega_loss = torsion_omega_math(
-            flat, idx, sigmas, is_proline, w_cis_proline, w_cis_general
+    n_atoms = restraints.topology.n_atoms
+    # Unchecked, the tiled indices of one conformer would silently reach into the next.
+    if xyz.shape[-2] != n_atoms:
+        raise ValueError(
+            f"xyz has {xyz.shape[-2]} atoms per conformer, the restraints {n_atoms}"
         )
-    else:
-        omega_loss = zero
+    batch = 1 if xyz.ndim == 2 else xyz.shape[0]
+    flat = xyz.reshape(batch * n_atoms, 3)
 
-    # --- Planarity (skip <=3-atom planes: coplanar by construction) ---
-    plane_buckets = []
-    for plane_data in rdict.get("plane", {}).values():
-        p_idx = plane_data.get("indices")
-        p_sig = plane_data.get("sigmas")
-        if p_idx is None or len(p_idx) == 0 or p_idx.shape[1] <= 3:
-            continue
-        tiled_idx = _tile_indices(p_idx.to(device=device), batch, n_atoms)
-        tiled_sig = (
-            p_sig.to(device=device, dtype=dtype)
-            if batch == 1
-            else p_sig.to(device=device, dtype=dtype).repeat(batch, 1)
-        )
-        plane_buckets.append((tiled_idx, tiled_sig))
-    planarity_loss = planarity_math(flat, plane_buckets) if plane_buckets else zero
-
-    total = (
-        bond_loss
-        + angle_loss
-        + chiral_loss
-        + torsion_loss
-        + omega_loss
-        + planarity_loss
-    )
-    if return_components:
+    def tiled(edge_type: str, origin: Optional[str] = None):
+        group = _restraint_group(restraints, edge_type, origin)
+        if group is None:
+            return None
         return {
-            "bond": bond_loss,
-            "angle": angle_loss,
-            "chiral": chiral_loss,
-            "torsion": torsion_loss,
-            "omega": omega_loss,
-            "planarity": planarity_loss,
-            "total": total,
+            key: (
+                _tile_indices(value.to(flat.device), batch, n_atoms)
+                if key == "indices"
+                else _tile_values(value.to(flat.device), batch, flat)
+            )
+            for key, value in group.items()
         }
-    return total
 
+    zero = flat.new_zeros(())
+    terms = dict.fromkeys(
+        ("bond", "angle", "chiral", "torsion", "omega", "planarity"), zero
+    )
 
-__all__ = ["batched_geometry_nll"]
+    bond = tiled("bond", "all")
+    if bond is not None:
+        terms["bond"] = bond_math(
+            flat, bond["indices"], bond["references"], bond["sigmas"]
+        )
+    angle = tiled("angle", "all")
+    if angle is not None:
+        terms["angle"] = _angle_nll(flat, angle)
+    chiral = tiled("chiral")
+    if chiral is not None:
+        terms["chiral"] = chiral_math(
+            flat, chiral["indices"], chiral["ideal_volumes"], chiral["sigmas"]
+        )
+    torsion = tiled("torsion", "all") if include_torsions else None
+    if torsion is not None:
+        terms["torsion"] = _unimodal_torsion_nll(restraints, flat, torsion)
+    omega = tiled("torsion", "omega") if include_omega else None
+    if omega is not None:
+        terms["omega"] = torsion_omega_math(
+            flat,
+            omega["indices"],
+            omega["sigmas"],
+            omega["is_proline"],
+            w_cis_proline,
+            w_cis_general,
+        )
+    planes = [
+        (
+            _tile_indices(indices.to(flat.device), batch, n_atoms),
+            _tile_values(sigmas.to(flat.device), batch, flat),
+        )
+        for indices, sigmas in _plane_groups(restraints)
+    ]
+    if planes:
+        terms["planarity"] = planarity_math(flat, planes)
+
+    total = sum(terms.values(), start=zero)
+    return {**terms, "total": total} if return_components else total
