@@ -1,59 +1,65 @@
-"""Native CPU (Rust ``torchref-kernels``) autograd wrapper for ``marginal_xray_nll``."""
+"""Native CPU kernel (``torchref-kernels``) for the marginal X-ray likelihood.
+
+The autograd wrapper around ``kernels/src/xray_ml.rs``, float32 only. The forward computes
+the NLL and both gradients in one pass; the backward only multiplies.
+"""
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
-from torchref.base.targets._dispatch import dense, first_order_only
-from torchref.base.targets.xray_ml_full import _gl_nodes
-from torchref.utils.native import buf, native
+from torchref.utils import native
+
+from ._dispatch import dense, first_order_only
+from .xray_ml_full import _gl_nodes
+
+_ENTRY_POINT = "marginal_xray_nll_f32"
 
 
-def has_native_xray_ml() -> bool:
-    """True iff the loaded ``torchref-kernels`` build exports ``marginal_xray_nll_f32``."""
-    mod = native()
-    return mod is not None and hasattr(mod, "marginal_xray_nll_f32")
+def why_unavailable() -> Optional[str]:
+    """``None`` if the kernel is usable, else why it is not.
+
+    ``torchref-kernels`` releases older than this kernel satisfy the ABI check, so the entry
+    point is looked up by name.
+    """
+    reason = native.why_unavailable()
+    if reason is None and not hasattr(native.native(), _ENTRY_POINT):
+        version = native.build_info()["version"]
+        reason = f"torchref-kernels {version} has no {_ENTRY_POINT}; install a newer one"
+    if reason is None:
+        return None
+    return f"the fused CPU X-ray likelihood kernel is not available: {reason}"
 
 
 class _MarginalXrayNative(torch.autograd.Function):
     @staticmethod
-    def forward(
-        ctx,
-        obs,
-        sigma,
-        Fc,
-        Sigma,
-        obs_power: int,
-        centric: bool,
-        n_quad: int,
-        n_sigma: float,
-    ):
+    def forward(ctx, obs, sigma, Fc, Sigma, obs_power, centric, n_quad, n_sigma):
         obs, sigma, Fc, Sigma = dense(obs, sigma, Fc, Sigma)
-        n = obs.numel()
-        out_nll = torch.empty_like(obs)
-        out_dFc = torch.empty_like(obs)
-        out_dSigma = torch.empty_like(obs)
-        if n > 0:
-            gl_x, gl_w = _gl_nodes(n_quad, obs.dtype, obs.device)
-            gl_x, gl_w = dense(gl_x, gl_w)
-            f32 = torch.float32  # dtype-ok: marginal_xray_nll_f32 Rust kernel ABI contract
-            native().marginal_xray_nll_f32(
-                buf(out_nll, f32, "out_nll"),
-                buf(out_dFc, f32, "out_dFc"),
-                buf(out_dSigma, f32, "out_dSigma"),
-                buf(obs, f32, "obs"),
-                buf(sigma, f32, "sigma"),
-                buf(Fc, f32, "Fc"),
-                buf(Sigma, f32, "Sigma"),
-                buf(gl_x, f32, "gl_x"),
-                buf(gl_w, f32, "gl_w"),
-                int(obs_power),
-                bool(centric),
-                float(n_sigma),
-                int(torch.get_num_threads()),
-            )
-        ctx.save_for_backward(out_dFc, out_dSigma)
-        return out_nll
+        nll, dFc, dSigma = (torch.empty_like(obs) for _ in range(3))
+        gl_x, gl_w = dense(*_gl_nodes(n_quad, obs.dtype, obs.device))
+        buffers = {
+            "out_nll": nll,
+            "out_dFc": dFc,
+            "out_dSigma": dSigma,
+            "obs": obs,
+            "sigma": sigma,
+            "Fc": Fc,
+            "Sigma": Sigma,
+            "gl_x": gl_x,
+            "gl_w": gl_w,
+        }
+        f32 = torch.float32  # dtype-ok: the kernel's fixed scalar type
+        getattr(native.native(), _ENTRY_POINT)(
+            *(native.buf(t, f32, name) for name, t in buffers.items()),
+            obs_power,
+            centric,
+            n_sigma,
+            native.num_threads(),
+        )
+        ctx.save_for_backward(dFc, dSigma)
+        return nll
 
     @staticmethod
     @first_order_only
@@ -74,7 +80,11 @@ def marginal_xray_nll_native(
     n_quad: int,
     n_sigma: float,
 ) -> torch.Tensor:
-    """Unified Rust CPU kernel for ``ml_full`` (``obs_power=1``) and ``ml_i`` (``obs_power=2``)."""
+    """CPU row of :data:`torchref.base.targets._marginal.MARGINAL_BACKENDS`.
+
+    Arguments as :func:`torchref.base.targets._marginal.marginal_nll`; the four tensors must
+    be float32 and share one shape. First-order only.
+    """
     return _MarginalXrayNative.apply(
-        obs, sigma, Fc, Sigma, int(obs_power), bool(centric), int(n_quad), float(n_sigma)
+        obs, sigma, Fc, Sigma, obs_power, centric, n_quad, n_sigma
     )

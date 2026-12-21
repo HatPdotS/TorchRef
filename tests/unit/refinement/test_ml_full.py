@@ -16,6 +16,7 @@ from torchref.base.targets.xray_likelihoods import (
     rice_marginal_per_refl,
     rice_per_refl,
 )
+from torchref.utils import use_portable
 
 DT = torch.float64
 
@@ -389,8 +390,10 @@ def test_compiled_path_matches_eager_and_does_not_recompile_per_size():
             torch.rand(n, generator=g) * 500 + 10,
         )
 
+    # The switch acts on the portable row, which a fused CPU kernel would replace.
     cfg.compile_targets.value = False
-    eager = {n: F.acentric_nll(*inputs(n)) for n in (37, 1000, 4096)}
+    with use_portable():
+        eager = {n: F.acentric_nll(*inputs(n)) for n in (37, 1000, 4096)}
 
     F._COMPILED.clear()
     counters.clear()
@@ -398,7 +401,8 @@ def test_compiled_path_matches_eager_and_does_not_recompile_per_size():
     try:
         seen = []
         for n in (37, 1000, 4096):
-            got = F.acentric_nll(*inputs(n))
+            with use_portable():
+                got = F.acentric_nll(*inputs(n))
             seen.append(counters["stats"].get("unique_graphs", 0))
             assert torch.allclose(got, eager[n], atol=1e-4, rtol=1e-4), f"n={n}"
         assert seen[-1] == seen[0], (
@@ -448,7 +452,7 @@ def test_a_compiled_kernel_that_fails_degrades_to_eager_once(monkeypatch):
     cfg.compile_targets.value = True
     try:
         F._COMPILED.clear()
-        with warnings.catch_warnings(record=True) as caught:
+        with use_portable(), warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             first = F.acentric_nll(*x)
             second = F.acentric_nll(*x)

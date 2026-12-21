@@ -302,15 +302,18 @@ _DEFAULT_COMPILE_TARGETS = False
 
 
 class CompileTargetsConfig:
-    """Whether to ``torch.compile`` the quadrature X-ray target kernels.
+    """Whether to ``torch.compile`` the eager quadrature of the ``ml_full`` X-ray target.
 
     ``compile_targets.value`` reads or sets it; initialised from
-    ``TORCHREF_COMPILE_TARGETS`` ("1"/"true"/"yes"/"on"). Applies to the full-form MLF
-    target (``--xray-mode ml_full``). Off by default because the first backward compile
-    takes minutes, so it pays only on large datasets or long and repeated runs in one
-    process. The kernels compile with ``dynamic=True``, so one compilation serves every
-    reflection count. Keep it off for float64 and gradient verification: that path is
-    the eager reference.
+    ``TORCHREF_COMPILE_TARGETS`` ("1"/"true"/"yes"/"on"). It decides how the portable row
+    of :data:`torchref.base.targets._marginal.MARGINAL_BACKENDS` runs for acentric
+    ``ml_full`` reflections, never which backend runs: a device with a fused kernel
+    (Metal, Triton, or the CPU kernel of ``torchref-kernels``) uses that kernel with the
+    switch on or off, and ``ml_i`` is never compiled. Off by default because the first
+    backward compile takes minutes, so it pays only without a fused kernel, on large
+    datasets or long and repeated runs in one process. The compiled quadrature is
+    ``dynamic=True``, so one compilation serves every reflection count. Keep it off for
+    float64 and gradient verification: that path is the eager reference.
     """
 
     def __init__(self):

@@ -27,7 +27,7 @@ import torch
 from torchref.config import get_compile_targets
 from torchref.utils.backends import TorchRefDegradationWarning
 
-from ._marginal import try_fused_marginal_nll
+from ._marginal import marginal_nll
 
 LOG_2PI = math.log(2.0 * math.pi)
 
@@ -162,6 +162,30 @@ def acentric_nll(F_obs, sigma, Fc, Sigma, n_quad=None, n_sigma=None, li0=None):
     ``li0`` is the ``log I0`` implementation; ``None`` takes :func:`log_i0_exact` for
     float64 inputs and the fast :func:`log_i0` otherwise.
 
+    With ``li0=None`` a float32 call runs the fused kernel of its device where there is
+    one (:data:`torchref.base.targets._marginal.MARGINAL_BACKENDS`). Those return first
+    derivatives only: ``create_graph=True`` raises, and
+    :func:`torchref.utils.use_portable` selects this eager form instead.
+    """
+    n_quad = N_QUAD if n_quad is None else n_quad
+    n_sigma = N_SIGMA if n_sigma is None else n_sigma
+    if li0 is not None:
+        return _acentric_nll_portable(F_obs, sigma, Fc, Sigma, n_quad, n_sigma, li0)
+    return marginal_nll(
+        F_obs,
+        sigma,
+        Fc,
+        Sigma,
+        obs_power=1,
+        centric=False,
+        n_quad=n_quad,
+        n_sigma=n_sigma,
+    )
+
+
+def _acentric_nll_portable(F_obs, sigma, Fc, Sigma, n_quad, n_sigma, li0=None):
+    """The quadrature in torch ops, on any device and dtype.
+
     Routes through a ``torch.compile(dynamic=True)`` build when
     ``torchref.config.compile_targets`` is on (off by default;
     ``TORCHREF_COMPILE_TARGETS``) and the standard configuration is in use -- eager
@@ -170,22 +194,7 @@ def acentric_nll(F_obs, sigma, Fc, Sigma, n_quad=None, n_sigma=None, li0=None):
     back to eager for the rest of the process with one
     :class:`~torchref.utils.backends.TorchRefDegradationWarning`.
     """
-    n_quad = N_QUAD if n_quad is None else n_quad
-    n_sigma = N_SIGMA if n_sigma is None else n_sigma
     if li0 is None:
-        if not get_compile_targets():
-            fused = try_fused_marginal_nll(
-                F_obs,
-                sigma,
-                Fc,
-                Sigma,
-                obs_power=1,
-                centric=False,
-                n_quad=n_quad,
-                n_sigma=n_sigma,
-            )
-            if fused is not None:
-                return fused
         # dtype-ok: selects the reference log-Bessel for float64, not an allocation
         li0 = log_i0_exact if F_obs.dtype is torch.float64 else log_i0
 
@@ -310,10 +319,11 @@ def centric_nll(F_obs, sigma, Fc, Sigma):
 
     ``torch.special.log_ndtr`` is required, not ``log(ndtr(.))``: the ``s = -1``
     branch drives the argument deep negative and the naive form underflows to
-    ``-inf``. On MPS, where ``log_ndtr`` falls back to CPU, float32 calls route
-    through the unified Metal quadrature kernel instead.
+    ``-inf``. MPS has no ``log_ndtr`` and would run it on the CPU, so float32 calls there
+    go through the Metal quadrature kernel, which is first-order only
+    (:data:`torchref.base.targets._marginal.CENTRIC_AMPLITUDE_BACKENDS`).
     """
-    fused = try_fused_marginal_nll(
+    return marginal_nll(
         F_obs,
         sigma,
         Fc,
@@ -322,10 +332,11 @@ def centric_nll(F_obs, sigma, Fc, Sigma):
         centric=True,
         n_quad=N_QUAD,
         n_sigma=N_SIGMA,
-        mps_only=True,
     )
-    if fused is not None:
-        return fused
+
+
+def _centric_nll_closed_form(F_obs, sigma, Fc, Sigma):
+    """:func:`centric_nll`'s formula in torch ops, on any device and dtype."""
     var = Sigma + sigma**2
     sw2 = 1.0 / (1.0 / Sigma + 1.0 / sigma**2)
     sw = torch.sqrt(sw2)

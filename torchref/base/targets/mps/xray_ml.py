@@ -1,13 +1,12 @@
-"""Metal (MPS) unified fused quadrature kernel for ``ml_i`` and ``ml_full``.
+"""Metal kernel for the marginal X-ray likelihood (``ml_full`` and ``ml_i``).
 
 One templated primitive ``eval_marginal<OBS_POWER, CENTRIC>`` computes::
 
     L = -log int_{t_lo}^{t_hi} p_prior(t; Fc, Sigma, CENTRIC) * N(obs; t**OBS_POWER, sigma) dt
 
-along with its exact analytical gradients wrt ``Fc`` and ``Sigma`` in a single
-register-resident pass (one GPU thread per reflection). ``OBS_POWER = 1`` serves
-``ml_full`` (both acentric and centric, avoiding MPS's CPU fallback for ``log_ndtr``);
-``OBS_POWER = 2`` serves ``ml_i`` and ``ml_i_twin``.
+and its analytical gradients wrt ``Fc`` and ``Sigma`` in one pass, one GPU thread per
+reflection. ``OBS_POWER = 1`` is the amplitude likelihood ``ml_full``, ``OBS_POWER = 2`` the
+intensity likelihood ``ml_i``. First-order only.
 """
 
 from __future__ import annotations
@@ -35,7 +34,7 @@ inline float log1p_pos(float u) {
     return (s == 1.0f) ? u : log(s) * (u / (s - 1.0f));
 }
 
-// Branchless log(I0(x) * exp(-|x|)) (Abramowitz & Stegun 9.8.1 / 9.8.2).
+// log(I0(x) * exp(-|x|)) (Abramowitz & Stegun 9.8.1 / 9.8.2).
 inline float log_i0e_f(float x) {
     float xc = fabs(x);
     if (xc <= 3.75f) {
@@ -343,6 +342,7 @@ def _get_lib():
 
 
 def why_unavailable() -> Optional[str]:
+    """``None`` if the shaders compile and MPS is present, else why they cannot run."""
     if _get_lib() is not None:
         return None
     reason = _lib_error[0] if _lib_error else "unknown reason"
@@ -396,7 +396,11 @@ def marginal_xray_nll_mps(
     n_quad: int,
     n_sigma: float,
 ) -> torch.Tensor:
-    """Unified Metal kernel for ``ml_full`` (``obs_power=1``) and ``ml_i`` (``obs_power=2``)."""
+    """MPS row of the tables in :mod:`torchref.base.targets._marginal`.
+
+    Arguments as :func:`torchref.base.targets._marginal.marginal_nll`; the four tensors must
+    be float32 and share one shape. First-order only.
+    """
     kernel_name = _KERNEL_NAMES[(int(obs_power), bool(centric))]
     return _MarginalXrayMPS.apply(
         obs, sigma, Fc, Sigma, kernel_name, int(n_quad), float(n_sigma)
