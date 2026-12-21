@@ -15,6 +15,7 @@ Unreleased
 - Fixed float32 accuracy loss in the fast rotation function's spherical Bessel table near the zeros of ``j_0``: it normalises on ``j_0`` or ``j_1``, whichever is larger
 - Fixed ``fast_translation_function`` failing when the candidate's ``h_R`` is not on the default device
 - Faster VDW pair-list builds for models with many alternates or with atoms spread over the cell: the search skips symmetry images out of reach of the model and pairs between different altlocs
+- ``torchref.model`` and the voxel-list density splat no longer need ``torch.jit.script``, which torch 2.16 removed
 
 
 Version 0.8.1
