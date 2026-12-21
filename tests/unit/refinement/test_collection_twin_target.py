@@ -5,8 +5,9 @@ Pinned: at ``a = 0`` the twinned scaler reproduces ``difference_i`` and the abso
 changes and the gradient still reaches the light model; every dataset's scaled amplitude
 is the root of its twin-mixed intensity; ``ml_twin`` refuses an untwinned scaler and the
 two-moment path refuses a twin; difference-refine's scaler setup masks unmeasured mates
-and closes every dataset's free set; and the pooled fraction estimate stays small on
-untwinned data and is applied to the scaler.
+and closes every dataset's free set; the pooled fraction estimate stays small on
+untwinned data and is applied to the scaler, unless it is flagged as the law's other
+setting.
 
 The law ``h,k,-l`` is not a lattice symmetry of 1DAW's monoclinic cell -- it only has to
 be an involution for these checks, and it leaves some mates unmeasured, which is what
@@ -101,8 +102,9 @@ def test_scaled_amplitude_is_twinned(pair):
         fcalc = dc["light"].structure_factors(mc["light"], recalc=True)
         amp0 = scaler.untwinned_mixed(fcalc, mc["light"].fractions).abs()
     expected = torch.sqrt(0.75 * amp0**2 + 0.25 * amp0[idx] ** 2)
-    strong = amp0 > 0.3 * amp0.mean()
-    torch.testing.assert_close(amp[strong], expected[strong], rtol=3e-5, atol=0)
+    # atol for the two model evaluations, which an accelerator does not repeat bit for bit.
+    atol = 1e-5 * float(amp0.mean())
+    torch.testing.assert_close(amp, expected, rtol=1e-5, atol=atol)
 
 
 def test_refusals(pair):
@@ -113,6 +115,21 @@ def test_refusals(pair):
     CollectionTwinScaler.convert(scaler).set_twin(LAW, 0.1)
     with pytest.raises(NotImplementedError, match="two-moment"):
         scaler.forward_batched(None, None)
+
+
+def test_misindexed_data_keep_the_fraction(pair, monkeypatch):
+    from torchref.cli.collection_difference_refine import (
+        estimate_twin_fraction,
+        setup_scaler,
+    )
+    from torchref.refinement.model_error_estimation import twin_fraction
+
+    dc, mc = pair
+    scaler = setup_scaler(dc, mc, dc["dark"].device, twin_law=LAW, twin_fraction=0.2)
+    flagged = twin_fraction.TwinFractionEstimate(0.5, float("nan"), 1, True)
+    monkeypatch.setattr(twin_fraction, "estimate_twin_fraction", lambda *a, **k: flagged)
+    assert estimate_twin_fraction(dc, mc, scaler).alternative_setting
+    assert scaler.twin_fraction == 0.2
 
 
 def test_difference_refine_setup_masks_closes_and_estimates(pair):

@@ -19,6 +19,8 @@ them pointing at the twinned one. :func:`prepare_twinned_data` makes the matchin
 to the data: it masks reflections whose mate is unmeasured and closes the free set.
 """
 
+from typing import Optional
+
 import torch
 
 from torchref.base.reciprocal.twinning import (
@@ -32,7 +34,49 @@ from torchref.base.reciprocal.twinning import (
 from .collection_scaler import CollectionScaler
 from .scaler import Scaler
 
-__all__ = ["TwinScaler", "CollectionTwinScaler", "prepare_twinned_data"]
+__all__ = [
+    "TwinScaler",
+    "CollectionTwinScaler",
+    "prepare_twinned_data",
+    "validated_twin_index",
+]
+
+
+def _checked_fraction(twin_fraction: float) -> float:
+    if not 0.0 <= float(twin_fraction) <= 0.5:
+        raise ValueError(f"twin_fraction must lie in [0, 0.5], got {twin_fraction}")
+    return float(twin_fraction)
+
+
+def validated_twin_index(data, twin_law: str, twin_fraction: float = 0.0) -> TwinIndex:
+    """Check a twin law and fraction against ``data`` and build the index; changes nothing.
+
+    Parameters
+    ----------
+    data : ReflectionData
+        Supplies ``hkl`` and ``spacegroup``.
+    twin_law : str
+        Reciprocal-space law, e.g. ``'-h,-k,l'``; see
+        :func:`~torchref.base.reciprocal.twinning.parse_twin_law`.
+    twin_fraction : float, optional
+        Only checked. Default 0.
+
+    Returns
+    -------
+    TwinIndex
+        From :func:`~torchref.base.reciprocal.twinning.build_twin_index`.
+
+    Raises
+    ------
+    ValueError
+        If the law is malformed, no two-domain twin law or a symmetry of the data, if the
+        reflection list cannot be twinned, or if the fraction is outside ``[0, 0.5]``.
+    """
+    _checked_fraction(twin_fraction)
+    try:
+        return build_twin_index(data.hkl, parse_twin_law(twin_law), data.spacegroup)
+    except ValueError as err:
+        raise ValueError(f"cannot twin these data with {twin_law!r}: {err}") from err
 
 
 class _TwinMixin:
@@ -69,7 +113,12 @@ class _TwinMixin:
         scaler.__class__ = cls
         return scaler
 
-    def set_twin(self, twin_law: str, twin_fraction: float = 0.0) -> TwinIndex:
+    def set_twin(
+        self,
+        twin_law: str,
+        twin_fraction: float = 0.0,
+        index: Optional[TwinIndex] = None,
+    ) -> TwinIndex:
         """Build the twin-mate index on the scaler's data and set the fraction.
 
         Parameters
@@ -79,6 +128,9 @@ class _TwinMixin:
             :func:`~torchref.base.reciprocal.twinning.parse_twin_law`.
         twin_fraction : float, optional
             ``a`` in ``[0, 0.5]``. Default 0, the identity.
+        index : TwinIndex, optional
+            :func:`validated_twin_index` of this law on the scaler's data, when the
+            caller has it already.
 
         Returns
         -------
@@ -86,26 +138,30 @@ class _TwinMixin:
             The index. Reflections whose mate is not measured (``~found``) are predicted
             untwinned here; the caller masks them out of the targets.
 
+        Raises
+        ------
+        ValueError
+            If the law or the fraction is refused; the scaler is then unchanged.
+
         Warnings
         --------
         The index is tied to the data's ``hkl`` as it is now. Filtering the data
         afterwards invalidates it; call this again.
         """
-        data = self._data
-        idx = build_twin_index(data.hkl, parse_twin_law(twin_law), data.spacegroup)
+        idx = index
+        if idx is None:
+            idx = validated_twin_index(self._data, twin_law)
+        self.set_twin_fraction(twin_fraction)
         self.register_buffer("twin_index", idx.index, persistent=False)
         self.register_buffer("twin_found", idx.found, persistent=False)
         self.twin_law = twin_law
-        self.set_twin_fraction(twin_fraction)
         return idx
 
     def set_twin_fraction(self, twin_fraction: float) -> None:
         """Set ``a``, a plain float in ``[0, 0.5]`` and never an optimiser parameter:
         fitted by gradient it is biased toward 0.5 (see
         :mod:`torchref.refinement.model_error_estimation.twin_fraction`)."""
-        if not 0.0 <= float(twin_fraction) <= 0.5:
-            raise ValueError(f"twin_fraction must lie in [0, 0.5], got {twin_fraction}")
-        self.twin_fraction = float(twin_fraction)
+        self.twin_fraction = _checked_fraction(twin_fraction)
 
     def _twin(self, F: torch.Tensor) -> torch.Tensor:
         """The root of the twin-mixed ``|F|**2``, carried on the phase of ``F``.
@@ -157,14 +213,22 @@ class _TwinMixin:
         state[prefix + "twin_fraction"] = self.twin_fraction
         return state
 
-    def load_state_dict(self, state_dict, strict=True):
-        """Load the base state, then rebuild the twin from the saved law and fraction."""
-        law = state_dict.pop("twin_law", None)
-        fraction = state_dict.pop("twin_fraction", 0.0)
-        result = super().load_state_dict(state_dict, strict=strict)
-        if law is not None:
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        """Restore the saved law and fraction with the base state.
+
+        The per-module hook rather than ``load_state_dict``, which torch calls only on
+        the module a state is loaded into: a refinement's checkpoint reaches its scaler
+        through here.
+        """
+        law = state_dict.pop(prefix + "twin_law", None)
+        fraction = state_dict.pop(prefix + "twin_fraction", 0.0)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+        if law is None:
+            return
+        if law == self.twin_law:
+            self.set_twin_fraction(fraction)
+        else:
             self.set_twin(law, fraction)
-        return result
 
 
 class TwinScaler(_TwinMixin, Scaler):

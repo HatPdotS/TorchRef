@@ -3,7 +3,8 @@
 Pinned: the law parser returns the integer matrix and rejects non-lattice and
 non-involutory operators; on a real hexagonal reflection list (6JZA, P6_2, law k,h,-l)
 every found mate is the canonical image of ``T h``, the mate of the mate is the
-reflection itself and a missing mate points at the reflection's own row; the mixture is exact at ``a = 0``, the identity on self-mapped
+reflection itself and a missing mate points at the reflection's own row; a law that
+relates no two reflections, or breaks the crystal's symmetry, is refused; the mixture is exact at ``a = 0``, the identity on self-mapped
 reflections and differentiable through both terms; a closed free set holds both members of every pair
 and keeps every reflection that was free.
 """
@@ -85,6 +86,40 @@ def test_twin_index_rejects_unreduced_lists(p62_data):
         build_twin_index(-hkl, T, p62_data.spacegroup)
     with pytest.raises(ValueError, match="more than one row"):
         build_twin_index(torch.cat([hkl, hkl]), T, p62_data.spacegroup)
+
+
+@pytest.mark.parametrize("law", ["h,k,l", "-h,-k,-l", "-h,-k,l", "h+k,-k,-l"])
+def test_twin_index_rejects_laws_of_the_crystal(p62_data, law):
+    """The identity, Friedel's law and P6_2's own twofold map every reflection onto an
+    equivalent of itself; ``h+k,-k,-l`` is not in its Laue group 6/m and is accepted."""
+    T = parse_twin_law(law)
+    if law == "h+k,-k,-l":
+        ti = build_twin_index(p62_data.hkl, T, p62_data.spacegroup)
+        assert bool((ti.index.cpu() != torch.arange(len(ti.index))).any())
+        return
+    with pytest.raises(ValueError, match="not a twin law"):
+        build_twin_index(p62_data.hkl, T, p62_data.spacegroup)
+
+
+def test_twin_index_rejects_laws_that_break_the_symmetry():
+    """``k,h,-l`` does not commute with a monoclinic twofold along ``b``."""
+    from torchref import ROOT_TORCHREF
+    from torchref.io import ReflectionData
+
+    data = ReflectionData()
+    data.load_mtz(f"{ROOT_TORCHREF}/tests/files/mtz/3VRJ.mtz")
+    with pytest.raises(ValueError, match="different twin mates"):
+        build_twin_index(data.hkl, parse_twin_law("k,h,-l"), data.spacegroup)
+
+
+def test_twin_index_rejects_a_list_without_mates(p62_data):
+    T = parse_twin_law("k,h,-l")
+    ti = build_twin_index(p62_data.hkl, T, p62_data.spacegroup)
+    index = ti.index.cpu()
+    own = torch.arange(len(index))
+    lower_half = p62_data.hkl[(index >= own).to(p62_data.hkl.device)]
+    with pytest.raises(ValueError, match="unmeasured"):
+        build_twin_index(lower_half, T, p62_data.spacegroup)
 
 
 def test_twin_mix_exact_at_zero_and_identity_on_self_mapped(p62_data):

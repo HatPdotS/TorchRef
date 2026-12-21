@@ -144,7 +144,11 @@ def build_twin_index(hkl: torch.Tensor, T: torch.Tensor, spacegroup) -> TwinInde
     ValueError
         If ``hkl`` is not ``(N, 3)`` or holds two rows of one symmetry class (an
         anomalous list with Friedel mates kept apart, or a list not reduced to the ASU),
-        for which "the mate's row" is ambiguous.
+        for which "the mate's row" is ambiguous. If ``T`` relates no two reflections of
+        the list: every ``T h`` is symmetry-equivalent to ``h`` (``T`` is the identity or
+        belongs to the Laue group), or no mate was measured. If the mate of a mate is not
+        the reflection itself: ``T`` then does not map the Laue group onto itself, so
+        ``I(T h)`` depends on which equivalent of ``h`` is listed.
 
     Notes
     -----
@@ -181,6 +185,23 @@ def build_twin_index(hkl: torch.Tensor, T: torch.Tensor, spacegroup) -> TwinInde
     hit = sorted_keys[pos] == mate_keys
     own = torch.arange(n, dtype=order.dtype)
     index = torch.where(hit, order[pos], own)
+    if not torch.equal(index[index], own):
+        raise ValueError(
+            f"the twin law {T.tolist()} does not map the symmetry of {spacegroup.hm} onto "
+            "itself: equivalents of one reflection get different twin mates"
+        )
+    if bool((index == own).all()):
+        law = T.tolist()
+        if bool(hit.all()):
+            raise ValueError(
+                f"the twin law {law} maps every reflection onto a symmetry equivalent of "
+                f"itself in {spacegroup.hm}: it is a symmetry of the crystal's own "
+                "diffraction, not a twin law"
+            )
+        raise ValueError(
+            f"the twin law {law} relates no two reflections of this list: the mate of "
+            "every reflection it does not map onto itself is unmeasured"
+        )
     return TwinIndex(index.to(idt).to(device), hit.to(device))
 
 

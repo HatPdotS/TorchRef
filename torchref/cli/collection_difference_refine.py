@@ -189,7 +189,9 @@ def estimate_twin_fraction(dataset_collection, model_collection, scaler):
     intensities, with a free scale and offset per dataset and resolution shell; see
     :func:`~torchref.refinement.model_error_estimation.twin_fraction.estimate_twin_fraction`.
     The difference target is never used: its gradient in the fraction is biased toward
-    0.5 by the light model's error. Amplitude-only data are squared.
+    0.5 by the light model's error. Amplitude-only data are squared. The fraction in
+    use is kept when the estimate sets ``alternative_setting``: the data then need
+    reindexing and no fraction describes them.
     """
     import torch
 
@@ -217,6 +219,9 @@ def estimate_twin_fraction(dataset_collection, model_collection, scaler):
         mask &= torch.isfinite(I_obs)
         dss = common_geom(dc[keys[0]])[1]
         est = estimate(I_obs, I_calc, scaler.twin_index, mask, dss)
+    if est.alternative_setting:
+        log.warning(f"  Twin fraction kept at {scaler.twin_fraction:.4f}")
+        return est
     scaler.set_twin_fraction(est.twin_fraction)
     log.info(
         f"  Twin fraction (pooled work-set intensities): {est.twin_fraction:.4f} "

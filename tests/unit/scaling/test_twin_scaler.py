@@ -4,9 +4,10 @@ Pinned on 6JZA (P6_2, law k,h,-l): at ``a = 0`` the output is the untwinned scal
 bit for bit; at ``a > 0`` its squared modulus is the twin mixture of the per-domain
 intensities and its phase is domain 1's, down to ``F = 0``, where the gradient of the
 modulus stays that of the exact mixture; batched input works; a reflection subset, a
-forward before ``set_twin`` and a fraction outside ``[0, 0.5]`` are refused; the law and
-fraction survive a state round trip; and conversion keeps the object, so a target
-holding the scaler sees the twin.
+forward before ``set_twin``, a fraction outside ``[0, 0.5]`` and a symmetry of the crystal
+are refused, the last two without a change to the scaler; the law and fraction survive a
+state round trip, also inside a parent module; and conversion keeps the object, so a
+target holding the scaler sees the twin.
 """
 
 import pytest
@@ -131,6 +132,29 @@ def test_refusals(scaler, model_data):
         scaler.set_twin_fraction(0.6)
     with pytest.raises(TypeError, match="converts a CollectionScaler"):
         CollectionTwinScaler.convert(scaler)
+
+
+def test_refused_twin_changes_nothing(scaler):
+    TwinScaler.convert(scaler)
+    index = scaler.set_twin(LAW, 0.1).index
+    for law, fraction in [("h,k,l", 0.2), ("-h,-k,l", 0.2), (LAW, 0.6), ("k,l", 0.2)]:
+        with pytest.raises(ValueError):
+            scaler.set_twin(law, fraction)
+        assert (scaler.twin_law, scaler.twin_fraction) == (LAW, 0.1)
+        assert scaler.twin_index is index
+
+
+def test_state_loads_through_a_parent(scaler, model_data):
+    model, data = model_data
+    parent = torch.nn.ModuleDict({"s": TwinScaler.convert(scaler)})
+    scaler.set_twin(LAW, 0.25)
+    state = parent.state_dict()
+    fresh = Scaler(model, data)
+    fresh.initialize()
+    TwinScaler.convert(fresh).set_twin(LAW, 0.0)
+    torch.nn.ModuleDict({"s": fresh}).load_state_dict(state, strict=False)
+    assert fresh.twin_fraction == 0.25
+    assert state["s.twin_law"] == LAW
 
 
 def test_state_round_trip(scaler, model_data):

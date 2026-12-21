@@ -518,14 +518,7 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
     def _build_xray_targets(self, mode: str) -> None:
         """Build the work/test x-ray targets for ``mode`` with the full configuration."""
         if getattr(self, "_twin", None) is not None:
-            from .targets.xray._specs import XRAY_TARGETS
-
-            if not XRAY_TARGETS.by_name(mode).target_cls.supports_twinning:
-                raise ValueError(
-                    f"x-ray mode {mode!r} cannot be twinned: its likelihood describes one "
-                    "untwinned structure factor. Use 'ml_i_twin' (intensities) or "
-                    "'nll_i', 'nll', 'ls'."
-                )
+            self._require_twinnable(mode)
         kw = self._xray_target_kwargs()
         self.xray_target_work = create_xray_target(
             mode=mode, use_work_set=True, **kw
@@ -538,6 +531,18 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
     # ------------------------------------------------------------------
     # Twinning.
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _require_twinnable(mode: str) -> None:
+        """Raise ``ValueError`` unless x-ray mode ``mode`` supports twinning."""
+        from .targets.xray._specs import XRAY_TARGETS
+
+        if not XRAY_TARGETS.by_name(mode).target_cls.supports_twinning:
+            raise ValueError(
+                f"x-ray mode {mode!r} cannot be twinned: its likelihood describes one "
+                "untwinned structure factor. Use 'ml_i_twin' (intensities) or "
+                "'nll_i', 'nll', 'ls'."
+            )
 
     def set_twin(
         self,
@@ -578,7 +583,9 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
         Raises
         ------
         ValueError
-            If the x-ray mode cannot be twinned.
+            If the x-ray mode cannot be twinned, the law is malformed or a symmetry of
+            the data (it then relates no two reflections), or the fraction is out of
+            range. The refinement and its data are then unchanged.
 
         Warnings
         --------
@@ -595,12 +602,21 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
         return self
 
     def _install_twin(self, twin_law, twin_fraction, close_free) -> None:
-        """Twin the scaler, mask unmatched reflections and close the free set."""
-        from torchref.scaling.twin import TwinScaler, prepare_twinned_data
+        """Twin the scaler, mask unmatched reflections and close the free set.
 
+        Everything that can be refused is checked before the first change.
+        """
+        from torchref.scaling.twin import (
+            TwinScaler,
+            prepare_twinned_data,
+            validated_twin_index,
+        )
+
+        self._require_twinnable(self.xray_mode)
+        index = validated_twin_index(self.reflection_data, twin_law, twin_fraction)
         if not isinstance(self.scaler, TwinScaler):
             TwinScaler.convert(self.scaler)
-        index = self.scaler.set_twin(twin_law, twin_fraction)
+        self.scaler.set_twin(twin_law, twin_fraction, index=index)
         n_moved = prepare_twinned_data(self.reflection_data, index, close_free)
         self._twin = {"law": twin_law, "fraction": float(twin_fraction), "refine": False}
         log.info(
@@ -627,7 +643,9 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
         Returns
         -------
         TwinFractionEstimate
-            The estimate, also logged; the fraction is applied to the scaler.
+            The estimate, also logged, and applied to the scaler unless it sets
+            ``alternative_setting``: such data need reindexing, no fraction describes
+            them, and the one in use is kept.
         """
         from torchref.refinement.model_error_estimation.twin_fraction import (
             estimate_twin_fraction,
@@ -645,6 +663,9 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
             mask = torch.isfinite(I_obs) & self.scaler.twin_found
             _, dss = self.xray_target_work._geom()
             est = estimate_twin_fraction(I_obs, I_calc, self.scaler.twin_index, mask, dss)
+        if est.alternative_setting:
+            log.warning(f"Twin fraction kept at {twin['fraction']:.4f}")
+            return est
         self.scaler.set_twin_fraction(est.twin_fraction)
         twin["fraction"] = est.twin_fraction
         log.info(
@@ -1288,7 +1309,8 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
         call this. Checkpoint entries that are not a parameter or buffer here (the
         model's cell, atom table and other metadata) are ignored. A data file without
         R-free flags gets a newly drawn free set on every build, so restoring from it
-        changes the work/free split.
+        changes the work/free split. A twinned refinement gets the saved twin fraction
+        back; its law, like the other settings, must be set before the call.
 
         Parameters
         ----------
@@ -1300,9 +1322,19 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
         ------
         RuntimeError
             If a parameter or buffer of this instance is missing from the checkpoint or
-            has a different shape there.
+            has a different shape there, or if the checkpoint's twin law is not this
+            instance's.
         """
         state_dict = torch.load(path, map_location=self.device, weights_only=False)
+        # The mask and the free set follow from the law and are not in the checkpoint.
+        twin = getattr(self, "_twin", None)
+        law = None if twin is None else twin["law"]
+        saved_law = state_dict.get("scaler.twin_law")
+        if law != saved_law:
+            raise RuntimeError(
+                f"{path} was refined with twin law {saved_law!r}, this refinement has "
+                f"{law!r}; build it with the same twin_law."
+            )
         missing = self.load_state_dict(state_dict, strict=False).missing_keys
         if missing:
             raise RuntimeError(
@@ -1310,6 +1342,8 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
                 f"refinement, e.g. {missing[:5]}; build the refinement from the same "
                 "input files and settings as the saved one."
             )
+        if twin is not None:
+            twin["fraction"] = self.scaler.twin_fraction
         # The cached F_sol was computed from the solvent mask the checkpoint replaced.
         self.scaler._f_sol_raw = None
         log.info(f"Loaded refinement state from {path}")

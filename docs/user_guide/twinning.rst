@@ -22,7 +22,10 @@ Running a twinned refinement
 ``--twin-law`` takes the law in reciprocal-space notation (``h,-k,-h-l``,
 ``-h,-k,l``, …), written as it stands even when it starts with ``-``. It must be an
 integer involution with determinant ±1; anything else is refused, including laws that
-are fractional in the data's setting. ``--twin-fraction`` fixes ``a``, or gives its
+are fractional in the data's setting. A law that maps every reflection onto a symmetry
+equivalent of itself (``h,k,l``, or an operator of the crystal's own Laue group) is
+refused too: it mixes nothing. So is one that does not map the Laue group onto itself
+(``k,h,-l`` in a monoclinic cell). ``--twin-fraction`` fixes ``a``, or gives its
 start value with ``--refine-twin-fraction``. Without ``--xray-mode`` the mode becomes
 ``ml_i_twin``, which needs intensities.
 
@@ -99,8 +102,8 @@ and light datasets.
 
 When the data fit ``1 - a`` far better than ``a`` the estimate sets
 ``alternative_setting`` and logs a warning: the data are indexed in the other setting of
-the twin law relative to the model. Reindex the reflections with the twin law; the
-reported fraction is meaningless.
+the twin law relative to the model. Reindex the reflections with the twin law. The
+estimate is then meaningless and is not applied: the fraction in use is kept.
 
 Free reflections and twinning
 -----------------------------
