@@ -30,10 +30,6 @@ if TYPE_CHECKING:
     from torchref.symmetry.cell import Cell
     from torchref.symmetry.symmetry import Symmetry
 
-#: 27 integer lattice offsets {-1, 0, 1}^3 searched around ``-round(f)`` so the
-#: shortest Cartesian lattice image is found even in strongly oblique cells.
-_LATTICE_NEIGHBOURS = np.array(list(product((-1, 0, 1), repeat=3)), dtype=np.float64)
-
 
 @dataclass(frozen=True)
 class EquivalentPose:
@@ -76,6 +72,51 @@ def _polar_cartesian_projector(
     return eye - q @ q.T
 
 
+def _lattice_neighbours(B: np.ndarray, continuous_frac: np.ndarray) -> np.ndarray:
+    """Integer offsets that contain the shortest image of any rounded residual.
+
+    For every ``g`` in ``[-1/2, 1/2]^3`` some returned ``m`` minimises
+    ``|P B (g + m)|`` over all of ``Z^3``, where ``P`` projects out the polar
+    directions. The fixed ``{-1, 0, 1}^3`` box has this property only for
+    near-reduced cells.
+
+    The bound: the minimum is at most ``r``, the largest ``|P B g|`` over the box
+    (reached at a corner). Adding a lattice vector along a polar axis leaves the
+    projected length alone, so a minimiser exists whose polar part is at most
+    ``s``, half the summed lengths of the polar lattice vectors. Its full length is
+    then at most ``hypot(r, s)``, and component ``i`` of a vector of length ``L`` is
+    at most ``L`` times the norm of row ``i`` of ``B^-1``.
+
+    Parameters
+    ----------
+    B : numpy.ndarray
+        Fractional-to-Cartesian matrix in Å, shape ``(3, 3)``.
+    continuous_frac : numpy.ndarray
+        Fractional polar directions in reduced row echelon form up to row scale, as
+        in :attr:`OriginShifts.continuous`, shape ``(D, 3)``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Integer-valued float64 offsets of shape ``(M, 3)``.
+    """
+    corners = np.array(list(product((-0.5, 0.5), repeat=3)))
+    projector = _polar_cartesian_projector(B, continuous_frac)
+    r = np.linalg.norm(corners @ B.T @ projector, axis=1).max()
+    s = 0.0
+    for v in continuous_frac:
+        lattice_vector = v / v[np.flatnonzero(np.abs(v) > 1e-6)[0]]
+        if not np.allclose(lattice_vector, np.round(lattice_vector), atol=1e-5):
+            raise ValueError(f"polar direction {v} is not a lattice direction")
+        s += 0.5 * np.linalg.norm(B @ lattice_vector)
+    reach = np.hypot(r, s) * np.linalg.norm(np.linalg.inv(B), axis=1)
+    # |g + m| <= reach and |g| <= 1/2; the slack covers rounding in the bound.
+    limits = np.floor(reach + 0.5 + 1e-6).astype(int)
+    return np.array(
+        list(product(*(range(-k, k + 1) for k in limits))), dtype=np.float64
+    )
+
+
 def equivalent_poses(
     xyz: torch.Tensor,
     cell: "Cell",
@@ -109,6 +150,12 @@ def equivalent_poses(
     list of EquivalentPose
         One entry per ``(operation, discrete_origin_shift)`` pair; all tensors
         live on ``xyz.device`` with ``xyz.dtype``.
+
+    Notes
+    -----
+    In a cell rounded away from its symmetry the fractional operation is not quite
+    rigid. The map returned is the nearest rotation, placed so the centroid lands
+    exactly where the fractional operation puts it.
     """
     if xyz.ndim != 2 or xyz.shape[-1] != 3:
         raise ValueError(f"xyz must have shape (N, 3), got {tuple(xyz.shape)}")
@@ -145,6 +192,7 @@ def equivalent_poses(
     disc = shifts.discrete.detach().cpu().numpy().astype(np.float64)
     cont = shifts.continuous.detach().cpu().numpy().astype(np.float64)
     polar_basis_cart = B @ cont.T if len(cont) else None  # (3, D)
+    neighbours = _lattice_neighbours(B, cont)  # (M, 3)
 
     cf = B_inv @ com
     out: list[EquivalentPose] = []
@@ -155,33 +203,35 @@ def equivalent_poses(
         for o in disc:
             c1 = r_f @ cf + s_f + o
             n0 = -np.round(c1)
-            f_all = c1[None, :] + n0[None, :] + _LATTICE_NEIGHBOURS  # (27, 3)
+            f_all = c1[None, :] + n0[None, :] + neighbours  # (M, 3)
 
             if polar_basis_cart is not None:
                 # Project each candidate's Cartesian COM orthogonally onto the
                 # continuous polar subspace: lam = -lstsq(B D^T, B f).
-                cart_all = f_all @ B.T  # (27, 3)
+                cart_all = f_all @ B.T  # (M, 3)
                 lam, _, _, _ = np.linalg.lstsq(
                     polar_basis_cart, -cart_all.T, rcond=None
-                )  # (D, 27)
-                cshifts = lam.T @ cont  # (27, 3)
+                )  # (D, M)
+                cshifts = lam.T @ cont  # (M, 3)
                 f_proj = f_all + cshifts
             else:
                 cshifts = np.zeros_like(f_all)
                 f_proj = f_all
 
             dists = np.linalg.norm(f_proj @ B.T, axis=-1)
-            best_idx = int(np.argmin(dists))
+            # Offsets along a polar axis tie; take the one with the least polar shift.
+            tied = np.flatnonzero(dists <= dists.min() + 1e-6)
+            best_idx = int(tied[np.argmin(np.linalg.norm(cshifts[tied], axis=-1))])
             best_dist = float(dists[best_idx])
-            best_n = n0 + _LATTICE_NEIGHBOURS[best_idx]
+            best_n = n0 + neighbours[best_idx]
             best_cshift = cshifts[best_idx]
-            total_frac = s_f + o + best_n + best_cshift
+            translation = B @ (c1 + best_n + best_cshift) - r_c @ com
 
             out.append(
                 EquivalentPose(
                     rotation=torch.tensor(r_c, dtype=out_dtype, device=out_device),
                     translation=torch.tensor(
-                        B @ total_frac, dtype=out_dtype, device=out_device
+                        translation, dtype=out_dtype, device=out_device
                     ),
                     com_distance=best_dist,
                     op_index=op_idx,
@@ -248,6 +298,7 @@ def pose_distance(
         .numpy()
         .astype(np.float64)
     )
+    R_frac = spacegroup.matrices.detach().cpu().numpy().astype(np.float64)
     s_frac = spacegroup.translations.detach().cpu().numpy().astype(np.float64)
 
     r1 = rotation_1.detach().cpu().numpy().astype(np.float64)
@@ -278,19 +329,21 @@ def pose_distance(
     cont = shifts.continuous.detach().cpu().numpy().astype(np.float64)  # (D, 3)
     polar_proj = _polar_cartesian_projector(B, cont)  # (3, 3)
 
+    neighbours = _lattice_neighbours(B, cont)  # (M, 3)
+
+    p1_frac = B_inv @ p1
     p2_frac = B_inv @ p2
     best_shift = float("inf")
     best_angle = min_angle
 
     for local_idx in np.flatnonzero(best_mask):
         op_idx = int(valid_ops[local_idx])
-        mapped_frac = B_inv @ (R_cart[op_idx] @ p1) + s_frac[op_idx]
+        mapped_frac = R_frac[op_idx] @ p1_frac + s_frac[op_idx]
         # Residual fractional offsets for every discrete origin shift: (O, 3).
         base = p2_frac[None, :] - (mapped_frac[None, :] + disc)
         base = base - np.round(base)
-        # Check all 27 nearby lattice vectors in case the cell is oblique.
-        cand_frac = base[:, None, :] + _LATTICE_NEIGHBOURS[None, :, :]  # (O, 27, 3)
-        cand_cart = cand_frac @ B.T @ polar_proj  # (O, 27, 3)
+        cand_frac = base[:, None, :] + neighbours[None, :, :]  # (O, M, 3)
+        cand_cart = cand_frac @ B.T @ polar_proj  # (O, M, 3)
         dist = float(np.linalg.norm(cand_cart, axis=-1).min())
         if dist < best_shift:
             best_shift = dist

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import itertools
+import math
 from pathlib import Path
 
+import gemmi
+import numpy as np
 import pytest
 import torch
 
@@ -257,3 +261,110 @@ def test_equivalent_poses_preserve_structure_factor_amplitudes_1daw():
             amp_equiv = model_copy(hkl).abs()
         rel_err = (amp_equiv - amp0).abs().mean() / amp0.mean()
         assert float(rel_err) < 5e-3, f"pose {idx} changed |F_calc| by {float(rel_err):.4e}"
+
+
+# Cells whose shortest lattice vectors are far from the given axes, with one group per
+# way the lattice enters the search: plain, polar, centred, both, and a polar axis off
+# the cell axes.
+_OBLIQUE = [
+    ("P -1", (10.0, 200.0, 50.0, 90.0, 90.0, 60.0)),
+    ("P 1 2 1", (10.0, 50.0, 200.0, 90.0, 125.0, 90.0)),
+    ("C 1 2 1", (10.0, 50.0, 200.0, 90.0, 125.0, 90.0)),
+    ("P 1 m 1", (10.0, 50.0, 200.0, 90.0, 125.0, 90.0)),
+    ("R 3:R", (60.0, 60.0, 60.0, 25.0, 25.0, 25.0)),
+]
+_BOX = np.array(list(itertools.product(range(-20, 21), repeat=3)), dtype=np.float64)
+
+
+def _brute_force_length(frac, B, continuous):
+    """Shortest ``frac + n`` in Å across the polar directions, over a 41^3 box."""
+    cart = (_BOX + frac) @ B.T
+    if len(continuous):
+        q, _ = np.linalg.qr(B @ continuous.T)
+        cart = cart - (cart @ q) @ q.T
+    return np.linalg.norm(cart, axis=1).min()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("sg_name, cell_params", _OBLIQUE)
+def test_pose_distance_is_the_shortest_image_in_oblique_cells(sg_name, cell_params):
+    """The centroid shift is the minimum over the whole lattice, not nearby cells only."""
+    cpu = torch.device("cpu")
+    cell = Cell(list(cell_params), device=cpu)
+    sg = SpaceGroup(sg_name, device=cpu)
+    B = cell.fractional_matrix.numpy().astype(np.float64)
+    shifts = sg.allowed_origin_shifts()
+    continuous = shifts.continuous.numpy().astype(np.float64)
+    same_rotation = [
+        c + d
+        for c in sg.centring_vectors().numpy().astype(np.float64)
+        for d in shifts.discrete.numpy().astype(np.float64)
+    ]
+    eye = torch.eye(3, dtype=get_float_dtype())
+    rng = np.random.default_rng(1)
+    for frac in rng.random((12, 3)):
+        position = torch.tensor(B @ frac, dtype=eye.dtype)
+        _, dist = pose_distance(eye, torch.zeros_like(position), eye, position, cell, sg)
+        expected = min(
+            _brute_force_length(frac - t, B, continuous) for t in same_rotation
+        )
+        assert dist == pytest.approx(expected, abs=1e-3)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("sg_name, cell_params", _OBLIQUE)
+def test_equivalent_poses_reach_the_nearest_image_in_oblique_cells(
+    sg_name, cell_params
+):
+    """Each pose has the smallest centroid distance, through an integer cell translation."""
+    cpu = torch.device("cpu")
+    cell = Cell(list(cell_params), device=cpu)
+    sg = SpaceGroup(sg_name, device=cpu)
+    B = cell.fractional_matrix.numpy().astype(np.float64)
+    shifts = sg.allowed_origin_shifts()
+    continuous = shifts.continuous.numpy().astype(np.float64)
+    discrete = shifts.discrete.numpy().astype(np.float64)
+    gen = torch.Generator().manual_seed(3)
+    xyz = torch.randn(20, 3, generator=gen, dtype=get_float_dtype()) * 5.0
+    xyz = xyz + torch.tensor([21.0, 33.0, 17.0], dtype=xyz.dtype)
+    com_frac = np.linalg.solve(B, xyz.numpy().astype(np.float64).mean(axis=0))
+
+    poses = equivalent_poses(xyz, cell, sg)
+    assert len(poses) == sg.n_ops * len(discrete)
+    for i, pose in enumerate(poses):
+        image = (
+            sg.matrices[pose.op_index].numpy() @ com_frac
+            + sg.translations[pose.op_index].numpy()
+        )
+        expected = _brute_force_length(
+            image + discrete[i % len(discrete)], B, continuous
+        )
+        assert pose.com_distance == pytest.approx(expected, abs=1e-3)
+        assert torch.equal(pose.lattice_shift, pose.lattice_shift.round())
+        moved = (xyz @ pose.rotation.T + pose.translation).mean(dim=0).numpy()
+        total = image + pose.origin_shift.numpy() + pose.lattice_shift.numpy()
+        np.testing.assert_allclose(moved, B @ total, atol=1e-3)
+
+
+@pytest.mark.unit
+def test_poses_are_consistent_in_a_cell_rounded_off_its_symmetry():
+    """The centroid lands on the fractional operation's image although B R B^-1 is not rigid."""
+    cpu = torch.device("cpu")
+    cell = Cell([120.0, 120.2, 80.0, 90.0, 90.0, 120.0], device=cpu)
+    sg = SpaceGroup("P 31 2 1", device=cpu)
+    B = cell.fractional_matrix
+    gen = torch.Generator().manual_seed(5)
+    xyz = torch.randn(30, 3, generator=gen, dtype=get_float_dtype()) * 8.0
+    xyz = xyz + torch.tensor([90.0, 70.0, 60.0], dtype=xyz.dtype)
+    com = xyz.mean(dim=0)
+    eye = torch.eye(3, dtype=xyz.dtype)
+    for pose in equivalent_poses(xyz, cell, sg):
+        image = sg.matrices[pose.op_index] @ (torch.linalg.inv(B) @ com)
+        image = image + sg.translations[pose.op_index]
+        exact = B @ (image + pose.origin_shift + pose.lattice_shift)
+        moved = xyz @ pose.rotation.T + pose.translation
+        assert torch.allclose(moved.mean(dim=0), exact, atol=1e-3)
+        assert pose.com_distance == pytest.approx(float(exact.norm()), abs=1e-3)
+        angle, dist = pose_distance(eye, com, pose.rotation, exact, cell, sg)
+        assert angle < 1e-2
+        assert dist < 1e-3
