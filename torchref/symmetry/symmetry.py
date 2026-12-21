@@ -22,10 +22,10 @@ Every expansion returns operations on the *leading* axis -- ``(n_ops, ...)``.
 
 from __future__ import annotations
 
-from itertools import product
 import math
 from dataclasses import dataclass, field
 from fractions import Fraction
+from itertools import product
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -511,7 +511,8 @@ class Symmetry(DeviceMixin):
         -------
         torch.Tensor
             Unique fractional translations of shape ``(n_centring, 3)`` in
-            ``[0, 1)``, on this group's device and dtype.
+            ``[0, 1)``, on this group's device and dtype. This is the cached
+            tensor itself: clone it before writing into it.
         """
         cached = self._cache.get("centring_vectors")
         if cached is not None:
@@ -525,9 +526,9 @@ class Symmetry(DeviceMixin):
         cen = np.mod(tran[ident], 1.0)
         cen[np.abs(cen - 1.0) < _PHASE_TOL] = 0.0
         cen[np.abs(cen) < _PHASE_TOL] = 0.0
-        uniq = np.unique(np.round(cen, 6), axis=0)
-        if len(uniq) == 0:
-            uniq = np.zeros((1, 3), dtype=np.float64)
+        # Rounding only identifies duplicates; 1/3 keeps its full precision.
+        _, first = np.unique(np.round(cen, 6), axis=0, return_index=True)
+        uniq = cen[first] if len(cen) else np.zeros((1, 3), dtype=np.float64)
         result = torch.tensor(uniq, dtype=self.dtype, device=self.device)
         self._cache["centring_vectors"] = result
         return result
@@ -545,7 +546,8 @@ class Symmetry(DeviceMixin):
         OriginShifts
             ``discrete`` of shape ``(n_discrete, 3)`` and ``continuous`` of
             shape ``(n_continuous, 3)`` in fractional coordinates, on this
-            group's device and dtype.
+            group's device and dtype. These are the cached tensors themselves:
+            clone them before writing into them.
         """
         cached = self._cache.get("allowed_origin_shifts")
         if cached is not None:
@@ -627,7 +629,8 @@ class Symmetry(DeviceMixin):
         -------
         torch.Tensor
             Fractional unit directions of shape ``(n_continuous, 3)``, on this
-            group's device and dtype.
+            group's device and dtype. This is the cached tensor itself: clone it
+            before writing into it.
         """
         return self.allowed_origin_shifts().continuous
 

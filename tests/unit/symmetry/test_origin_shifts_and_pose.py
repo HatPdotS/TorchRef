@@ -368,3 +368,69 @@ def test_poses_are_consistent_in_a_cell_rounded_off_its_symmetry():
         angle, dist = pose_distance(eye, com, pose.rotation, exact, cell, sg)
         assert angle < 1e-2
         assert dist < 1e-3
+
+
+def _discrete_order(sg, gemmi_group):
+    """``(n_discrete, n_continuous)`` from the determinantal divisors of ``I - R``.
+
+    In a primitive basis the shifts solve ``(I - R) t in Z^3`` for all ``R``, so the
+    stacked integer matrix's largest nonzero determinantal divisor counts the cosets
+    and its rank deficit the polar directions. No candidate grid is involved.
+    """
+    primitive = np.array(gemmi_group.centred_to_primitive().rot) / gemmi.Op.DEN
+    rot = sg.matrices.numpy()
+    cen = sg.centring_vectors().numpy()
+    for basis in (primitive, np.linalg.inv(primitive)):
+        inverse = np.linalg.inv(basis)
+        r = inverse @ rot @ basis
+        if np.allclose(r, r.round(), atol=1e-6) and np.allclose(
+            cen @ inverse.T, (cen @ inverse.T).round(), atol=1e-6
+        ):
+            break
+    else:
+        raise AssertionError("no primitive basis")
+    rows = np.unique((np.eye(3) - r).round().astype(int).reshape(-1, 3), axis=0)
+    rows = [row for row in rows if row.any()]
+    for rank in (3, 2, 1):
+        divisor = 0
+        for picked in itertools.combinations(rows, rank):
+            for cols in itertools.combinations(range(3), rank):
+                minor = np.linalg.det(np.array(picked)[:, cols])
+                divisor = math.gcd(divisor, round(minor))
+        if divisor:
+            return divisor, 3 - rank
+    return 1, 3
+
+
+@pytest.mark.unit
+def test_allowed_origin_shifts_are_complete_in_every_tabulated_setting():
+    """The coset count agrees with an exact integer count, and each shift keeps |F|."""
+    rng = np.random.default_rng(0)
+    xyz = rng.random((3, 3))
+    hkl = rng.integers(-9, 10, (30, 3))
+    for group in gemmi.spacegroup_table():
+        sg = SpaceGroup(group, dtype=torch.float64, device=torch.device("cpu"))
+        shifts = sg.allowed_origin_shifts()
+        counts = (len(shifts.discrete), len(shifts.continuous))
+        assert counts == _discrete_order(sg, group), group.xhm()
+
+        rot, tran = sg.matrices.numpy(), sg.translations.numpy()
+
+        def amplitudes(x):
+            expanded = np.einsum("oij,nj->oni", rot, x) + tran[:, None, :]
+            return np.abs(np.exp(2j * np.pi * (expanded @ hkl.T)).sum(axis=(0, 1)))
+
+        reference = amplitudes(xyz)
+        for shift in shifts.discrete.numpy():
+            polar = rng.random(counts[1]) @ shifts.continuous.numpy()
+            np.testing.assert_allclose(
+                amplitudes(xyz + shift + polar), reference, atol=1e-9
+            )
+
+
+@pytest.mark.unit
+def test_centring_vectors_keep_full_precision():
+    """Thirds are stored to the group's dtype, not to the deduplication tolerance."""
+    sg = SpaceGroup("R 3:H", dtype=torch.float64, device=torch.device("cpu"))
+    thirds = sg.centring_vectors() * 3.0
+    assert torch.allclose(thirds, thirds.round(), rtol=0.0, atol=1e-12)
