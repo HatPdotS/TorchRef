@@ -20,6 +20,7 @@ Unreleased
 - Under a twin law the free set is closed by default (a work reflection whose mate is free becomes free; ``--keep-free-set`` keeps the input set), and ``torchref.uniform-rfree --twin-law`` and ``ReflectionData.generate_rfree_flags(twin_law=...)`` draw twin mates into one set
 - The twin fraction is estimated from absolute intensities with a per-shell slope, intercept and residual variance (``estimate_twin_fraction``) rather than through an X-ray target, which would bias it toward 0.5 under model error. Data indexed in the twin law's other setting are flagged with a warning, and the fraction in use is kept, instead of being reported as a fraction of 0.5
 - A twin law that relates no two reflections (the identity, or a symmetry of the crystal) or does not preserve the crystal's symmetry is refused; a refused ``Refinement.set_twin`` leaves the refinement unchanged; and ``Refinement.load_state`` restores the twin fraction and refuses a checkpoint refined with another twin law
+- ``torchref.difference-refine`` names the target whose weight it calibrates in the log, instead of calling every one "two-moment"
 
 
 Version 0.8.1

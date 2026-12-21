@@ -152,8 +152,7 @@ class CollectionXrayTarget(Target):
     #: Multiplies the work-set loss. Rows carrying a likelihood whose magnitude differs
     #: from its siblings' set this so the term neither swamps nor is swamped by the
     #: restraints;
-    #: :meth:`~.intensity.CollectionTwoMomentIntensityTarget.calibrate_base_weight`
-    #: fits it against a reference target's gradient norm.
+    #: :meth:`calibrate_base_weight` fits it against a reference target's gradient norm.
     base_weight: float = 1.0
 
     def __init__(
@@ -260,14 +259,15 @@ class CollectionXrayTarget(Target):
         ref = _grad_norm(reference)
         if own <= floor:
             log.info(
-                "  two-moment calibration: own gradient is ~0, leaving "
+                f"  {self.name} weight calibration: own gradient is ~0, leaving "
                 f"base_weight at {self.base_weight:.4g}"
             )
             return self.base_weight
 
         self.base_weight = float(ratio * max(ref, floor) / own)
         log.info(
-            f"  two-moment weight calibration: |grad_ref|={ref:.4g}, "
+            f"  {self.name} weight calibration against {reference.name}: "
+            f"|grad_ref|={ref:.4g}, "
             f"|grad_self|={own:.4g}  ->  base_weight={self.base_weight:.4g}"
         )
         return self.base_weight

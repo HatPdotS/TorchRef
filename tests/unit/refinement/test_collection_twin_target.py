@@ -7,7 +7,7 @@ is the root of its twin-mixed intensity; ``ml_twin`` refuses an untwinned scaler
 two-moment path refuses a twin; difference-refine's scaler setup masks unmeasured mates
 and closes every dataset's free set; the pooled fraction estimate stays small on
 untwinned data and is applied to the scaler, unless it is flagged as the law's other
-setting.
+setting; and the weight calibration's log line names the calibrated row.
 
 The law ``h,k,-l`` is not a lattice symmetry of 1DAW's monoclinic cell -- it only has to
 be an involution for these checks, and it leaves some mates unmeasured, which is what
@@ -19,6 +19,7 @@ import torch
 
 from torchref.refinement.targets.collection import (
     CollectionDifferenceIntensityTarget,
+    CollectionDifferenceTarget,
     CollectionMLTarget,
     CollectionMLTwinTarget,
 )
@@ -115,6 +116,18 @@ def test_refusals(pair):
     CollectionTwinScaler.convert(scaler).set_twin(LAW, 0.1)
     with pytest.raises(NotImplementedError, match="two-moment"):
         scaler.forward_batched(None, None)
+
+
+def test_calibration_log_names_the_row(pair, caplog):
+    dc, mc = pair
+    scaler = _scaler(dc, mc)
+    row = CollectionDifferenceIntensityTarget(dc, mc, scaler=scaler)
+    reference = CollectionDifferenceTarget(dc, mc, scaler=scaler)
+    with caplog.at_level("INFO", logger="torchref"):
+        row.calibrate_base_weight(reference, mc.base_models[1].parameters())
+    lines = [r.getMessage() for r in caplog.records if "calibration" in r.getMessage()]
+    assert len(lines) == 1
+    assert f"{row.name} weight calibration against {reference.name}" in lines[0]
 
 
 def test_misindexed_data_keep_the_fraction(pair, monkeypatch):
