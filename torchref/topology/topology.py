@@ -379,6 +379,112 @@ class Topology(DeviceMixin):
         topology = Topology.from_columns(columns, device=self.atoms.residue_of.device)
         return topology, source, old_to_new, plan_to_new
 
+    def with_atoms(
+        self, columns: Mapping[str, np.ndarray]
+    ) -> Tuple["Topology", np.ndarray]:
+        """This topology's atoms with new ones added.
+
+        An atom whose ``(chain, resseq, icode)`` names an existing residue goes
+        immediately after that residue's atoms, for the reason
+        :meth:`with_hydrogens` gives; every other atom goes at the end, in the order
+        given, so new atoms sharing a ``(chain, resseq, icode)`` must be adjacent to
+        form one residue.
+
+        Parameters
+        ----------
+        columns : mapping
+            Identity of the new atoms, each shape ``(M,)``: ``name``, ``element``,
+            ``chain``, ``resseq`` and ``resname`` are required; ``altloc`` (default
+            blank), ``icode`` (default ``""``), ``is_hetatm`` (default False) and
+            ``charge`` (default 0) are optional.
+
+        Returns
+        -------
+        topology : Topology
+            Node-only, ``connected=False``.
+        order : numpy.ndarray
+            Where each atom of the result comes from, ``(N + M,)``: ``i < N`` is this
+            topology's atom ``i``, ``N + j`` is new atom ``j``. Gather per-atom values
+            from the old ones followed by the new ones with it.
+
+        Raises
+        ------
+        ValueError
+            If a required column is missing or the columns differ in length.
+        """
+        required = ("name", "element", "chain", "resseq", "resname")
+        missing = [key for key in required if key not in columns]
+        if missing:
+            raise ValueError(f"New atoms need the identity columns {missing}.")
+        m = len(columns["name"])
+        new = {
+            "altloc": np.full(m, " "),
+            "icode": np.full(m, ""),
+            "is_hetatm": np.zeros(m, dtype=bool),
+            "charge": np.zeros(m, dtype=np.int64),
+            **{key: np.asarray(columns[key]) for key in columns},
+        }
+        unknown = sorted(set(new) - set(IDENTITY_COLUMNS))
+        if unknown:
+            raise ValueError(f"Unknown identity columns {unknown}.")
+        lengths = {key: len(value) for key, value in new.items()}
+        if set(lengths.values()) != {m}:
+            raise ValueError(f"Identity columns differ in length: {lengths}.")
+        for key in ("name", "element", "chain", "icode", "resname", "altloc"):
+            new[key] = np.char.strip(new[key].astype(str))
+        new["altloc"] = np.where(new["altloc"] == "", " ", new["altloc"])
+
+        n = self.n_atoms
+        last = {self.residues.key(r): r for r in range(self.n_residues)}
+        joins: Dict[int, list] = {}
+        appended = []
+        for j in range(m):
+            key = (str(new["chain"][j]), int(new["resseq"][j]), str(new["icode"][j]))
+            if key in last:
+                joins.setdefault(last[key], []).append(n + j)
+            else:
+                appended.append(n + j)
+        order = []
+        for residue in range(self.n_residues):
+            start = int(self.residues.atom_start[residue])
+            end = int(self.residues.atom_end[residue])
+            order.extend(range(start, end))
+            order.extend(joins.get(residue, ()))
+        order = np.asarray(order + appended, dtype=np.int64)
+
+        old = self.columns()
+        merged = {}
+        for key in IDENTITY_COLUMNS:
+            values = np.asarray(new[key])
+            dtype = np.result_type(old[key].dtype, values.dtype)
+            merged[key] = np.concatenate(
+                [old[key].astype(dtype), values.astype(dtype)]
+            )[order]
+        topology = Topology.from_columns(merged, device=self.atoms.residue_of.device)
+        return topology, order
+
+    def without_atoms(self, remove: np.ndarray) -> Tuple["Topology", np.ndarray]:
+        """This topology's atoms less the ones ``remove`` names.
+
+        Parameters
+        ----------
+        remove : numpy.ndarray
+            Boolean mask over the atoms, shape ``(N,)``, or the rows to drop.
+
+        Returns
+        -------
+        topology : Topology
+            Node-only, ``connected=False``; a residue that loses every atom is gone.
+        kept : numpy.ndarray
+            Row of this topology each remaining atom was, ascending. Gather per-atom
+            values with it.
+        """
+        remove = np.asarray(remove)
+        mask = np.zeros(self.n_atoms, dtype=bool)
+        mask[remove] = True
+        kept = np.nonzero(~mask)[0]
+        return self.gather(kept), kept
+
     @property
     def device(self) -> torch.device:
         """Where the indexing tensors live. Derived from the atom graph."""

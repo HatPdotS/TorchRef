@@ -4,6 +4,7 @@ A class for modelling solvent contribution to structure factors.
 
 import logging
 import warnings
+from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -18,6 +19,8 @@ from torchref.config import get_float_dtype, get_int_dtype
 from torchref.utils.debug_utils import DebugMixin
 from torchref.utils.device_mixin import DeviceMixin
 from torchref.utils.device_resolution import resolve_device
+from torchref.model.context import atom_set
+from torchref.utils.caching import IdentityKey
 from torchref.utils.utils import ModuleReference
 
 log = get_logger(__name__)
@@ -181,6 +184,8 @@ class SolventModel(DeviceMixin, DebugMixin, nn.Module):
         self.float_type = float_type
         self.solvent_radius = radius
         self.erosion_radius = erosion_radius
+        # The atom set the mask was built over; see :meth:`mask_is_current`.
+        self._mask_key = IdentityKey()
         if optimize_phase or initial_phase_offset != 0.0:
             warnings.warn(
                 "SolventModel: the bulk-solvent phase offset is not refined or "
@@ -201,7 +206,6 @@ class SolventModel(DeviceMixin, DebugMixin, nn.Module):
         # Empty initialization
         if model is None:
             self.model = None
-            self.max_radius_angstrom = None
             # Register parameters with default values (will be overwritten by load_state_dict)
             self.log_k_solvent = nn.Parameter(
                 torch.log(
@@ -219,10 +223,6 @@ class SolventModel(DeviceMixin, DebugMixin, nn.Module):
         # Phenix-style parameters
         self.solvent_radius = radius  # For dilation (accessible surface)
         self.erosion_radius = erosion_radius  # For erosion (contact surface)
-
-        # For find_relevant_voxels: need to search far enough to capture accessible surface
-        # Maximum possible distance is max(VdW) + solvent_radius
-        self.max_radius_angstrom = self.model.get_vdw_radii().max() + radius
 
         if not isinstance(k_solvent, torch.Tensor):
             k_solvent = torch.tensor(
@@ -296,6 +296,25 @@ class SolventModel(DeviceMixin, DebugMixin, nn.Module):
             num = (w * ss * torch.log(d.clamp(min=1e-30))).sum()
             den = (w * ss * ss).sum().clamp(min=1e-30)
             return float(-num / den)
+
+    @property
+    def max_radius_angstrom(self) -> Optional[torch.Tensor]:
+        """Largest distance in Å at which an atom still shapes the mask: the largest
+        VdW radius of the model's current atoms plus the solvent radius, as a 0-dim
+        tensor; None without a model."""
+        if self.model is None:
+            return None
+        return self.model.get_vdw_radii().max() + self.solvent_radius
+
+    def mask_is_current(self) -> bool:
+        """Whether the mask was built over the model's present atom set.
+
+        False before the first build and after the model gained or lost atoms.
+        Atoms that only moved leave it True: the mask follows coordinates through
+        :meth:`update_solvent`, on the caller's schedule. Without a model there is
+        nothing to compare a loaded mask against, and it counts as current.
+        """
+        return self.model is None or self._mask_key.matches(atom_set(self.model))
 
     def get_solvent_mask(self):
         """
@@ -519,6 +538,7 @@ class SolventModel(DeviceMixin, DebugMixin, nn.Module):
             solvent_mask = ~protein_with_boundary
 
             self.register_buffer("solvent_mask", solvent_mask)
+            self._mask_key = IdentityKey(atom_set(self.model))
 
             if enabled(log, logging.DEBUG):
                 total_voxels = self.solvent_mask.numel()
@@ -560,6 +580,9 @@ class SolventModel(DeviceMixin, DebugMixin, nn.Module):
         assert hasattr(
             self, "solvent_mask"
         ), "Solvent mask not computed. Call get_solvent_mask() first."
+        # A mask of another atom set marks solvent where atoms now are, or the reverse.
+        if not self.mask_is_current():
+            self.get_solvent_mask()
         mask = self.solvent_mask.to(dtype=self.log_k_solvent.dtype)
         fsol = extract_structure_factor_from_grid(
             ifft(mask, self.model.cell.volume), hkl

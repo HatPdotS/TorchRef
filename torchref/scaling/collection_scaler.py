@@ -266,8 +266,8 @@ class CollectionScaler(ScalerBase):
 
     def _get_component_f_sol_raw(self, idx: int) -> torch.Tensor:
         """Raw (un-damped) complex solvent SFs for component *idx*, cached."""
-        if idx not in self._f_sol_raw_components:
-            sol = self._component_solvent_models[idx]
+        sol = self._component_solvent_models[idx]
+        if idx not in self._f_sol_raw_components or not sol.mask_is_current():
             self._f_sol_raw_components[idx] = sol.get_rec_solvent(self.hkl)
         return self._f_sol_raw_components[idx]
 
