@@ -1,8 +1,9 @@
-"""Triton (CUDA) unified fused quadrature kernel for ``ml_i`` and ``ml_full``.
+"""Triton (CUDA) kernel for the marginal X-ray likelihood (``ml_full`` and ``ml_i``).
 
-One compile-time-specialised primitive ``_marginal_xray_nll_kernel`` parameterized by
-``OBS_POWER`` (1 = ``ml_full``, 2 = ``ml_i`` / ``ml_i_twin``) and ``CENTRIC`` computes the
-marginal NLL and its exact analytical gradients wrt ``Fc`` and ``Sigma`` in one pass.
+``_marginal_xray_nll_kernel`` is specialised at compile time on ``OBS_POWER`` (1 = the
+amplitude likelihood ``ml_full``, 2 = the intensity likelihood ``ml_i``) and ``CENTRIC``,
+and returns the NLL and its analytical gradients wrt ``Fc`` and ``Sigma`` in one pass.
+First-order only.
 """
 
 from __future__ import annotations
@@ -145,8 +146,10 @@ def _log_i0e_and_omr(x):
 def _log_prior_t(t, Fc, inv_S, CENTRIC: tl.constexpr):
     d = t - Fc
     if CENTRIC:
-        return -0.5 * d * d * inv_S + _log1p_pos(tl.exp(-2.0 * t * Fc * inv_S))
-    return -d * d * inv_S + _log_i0e_f(2.0 * t * Fc * inv_S)
+        lp = -0.5 * d * d * inv_S + _log1p_pos(tl.exp(-2.0 * t * Fc * inv_S))
+    else:
+        lp = -d * d * inv_S + _log_i0e_f(2.0 * t * Fc * inv_S)
+    return lp
 
 
 @triton.jit
@@ -163,9 +166,11 @@ def _drho_j_t(t, J, obs, inv_sig2, Fc, inv_S, CENTRIC: tl.constexpr):
         y = t * fc_s
         yc = tl.maximum(y, 1e-3)
         ratio = tl.where(y < 1e-3, 1.0 - y * y * (1.0 / 3.0), _tanh_pos(yc) / yc)
-        return -0.5 * inv_S + 0.5 * fc_s * fc_s * ratio + meas
-    x = 2.0 * t * fc_s
-    return -inv_S + 2.0 * fc_s * fc_s / (0.5 + tl.sqrt(x * x + 2.25)) + meas
+        slope = -0.5 * inv_S + 0.5 * fc_s * fc_s * ratio + meas
+    else:
+        x = 2.0 * t * fc_s
+        slope = -inv_S + 2.0 * fc_s * fc_s / (0.5 + tl.sqrt(x * x + 2.25)) + meas
+    return slope
 
 
 @triton.jit
@@ -182,10 +187,12 @@ def _curv_j_t(t, J, inv_sig2, Fc, inv_S, CENTRIC: tl.constexpr):
             (2.0 / 3.0) - (8.0 / 15.0) * y * y,
             (th - yc * (1.0 - th * th)) / (yc * yc * yc),
         )
-        return inv_sig2 + 0.25 * a4 * shape
-    q = tl.sqrt(4.0 * J * a2 + 2.25)
-    p = 0.5 + q
-    return inv_sig2 + 4.0 * a4 / (q * p * p)
+        curv = inv_sig2 + 0.25 * a4 * shape
+    else:
+        q = tl.sqrt(4.0 * J * a2 + 2.25)
+        p = 0.5 + q
+        curv = inv_sig2 + 4.0 * a4 / (q * p * p)
+    return curv
 
 
 @triton.jit
@@ -194,8 +201,10 @@ def _log_h_p1(t, obs, inv_2s2, Fc, inv_S, CENTRIC: tl.constexpr):
     df = obs - tc
     lp = _log_prior_t(tc, Fc, inv_S, CENTRIC) - df * df * inv_2s2
     if CENTRIC:
-        return lp
-    return lp + tl.log(tc)
+        log_h = lp
+    else:
+        log_h = lp + tl.log(tc)
+    return log_h
 
 
 @triton.jit
@@ -231,8 +240,12 @@ def _marginal_xray_nll_kernel(
 
     if OBS_POWER == 1:
         inv_2s2 = 0.5 * inv_sig2
-        prior_a = 0.5 * inv_S if CENTRIC else inv_S
-        prior_b = Fc * inv_S if CENTRIC else 2.0 * Fc * inv_S
+        if CENTRIC:
+            prior_a = 0.5 * inv_S
+            prior_b = Fc * inv_S
+        else:
+            prior_a = inv_S
+            prior_b = 2.0 * Fc * inv_S
         a = prior_a + inv_2s2
         t0 = (obs * inv_sig2 + prior_b) / (2.0 * a)
         s = 1.0 / tl.sqrt(2.0 * a)
@@ -286,7 +299,10 @@ def _marginal_xray_nll_kernel(
         t_hi = tl.sqrt(J_hi)
         half_w = 0.5 * (t_hi - t_lo)
         mid = 0.5 * (t_hi + t_lo)
-        shift = peak if CENTRIC else peak + tl.log(tl.maximum(t_hi, 1e-30))
+        if CENTRIC:
+            shift = peak
+        else:
+            shift = peak + tl.log(tl.maximum(t_hi, 1e-30))
 
     acc = tl.zeros([BLOCK], dtype=tl.float32)
     acc_dFc = tl.zeros([BLOCK], dtype=tl.float32)
@@ -299,7 +315,10 @@ def _marginal_xray_nll_kernel(
         wk = tl.load(gl_w_ptr + k)
         t = tl.maximum(mid + half_w * xk, 1e-30)
         d = t - Fc
-        pred = t if OBS_POWER == 1 else t * t
+        if OBS_POWER == 1:
+            pred = t
+        else:
+            pred = t * t
         z = (obs - pred) * inv_sig
         log_meas = -0.5 * z * z
 
@@ -396,7 +415,11 @@ def marginal_xray_nll_triton(
     n_quad: int,
     n_sigma: float,
 ) -> torch.Tensor:
-    """Unified Triton CUDA kernel for ``ml_full`` (``obs_power=1``) and ``ml_i`` (``obs_power=2``)."""
+    """CUDA row of :data:`torchref.base.targets._marginal.MARGINAL_BACKENDS`.
+
+    Arguments as :func:`torchref.base.targets._marginal.marginal_nll`; the four tensors must
+    be float32 and share one shape. First-order only.
+    """
     return _MarginalXrayTriton.apply(
         obs, sigma, Fc, Sigma, int(obs_power), bool(centric), int(n_quad), float(n_sigma)
     )
