@@ -176,3 +176,50 @@ def test_rigid_motion_fit_and_projection(device):
     assert torch.allclose(grad.reshape(-1, 3).sum(dim=0), torch.zeros(3, device=device), atol=1e-4)
     net_torque = torch.linalg.cross(r.reshape(-1, 3), grad.reshape(-1, 3), dim=-1).sum(dim=0)
     assert torch.allclose(net_torque, torch.zeros(3, device=device), atol=1e-3)
+
+
+@pytest.mark.unit
+def test_atom_reductions_go_through_the_chunked_product(monkeypatch):
+    """Sums over atoms use ``utils.matmul``, which is what keeps them right on M1/M2."""
+    from torchref.base.alignment import rotation as module
+
+    lengths = []
+
+    def recording(a, b):
+        lengths.append(a.shape[-1])
+        return a @ b
+
+    monkeypatch.setattr(module, "matmul", recording)
+    points = torch.randn(50, 3, generator=torch.Generator().manual_seed(1))
+    kabsch(points, points)
+    kabsch(points, points, torch.ones(50))
+    fit_rigid_motion(points, points)
+    assert lengths == [50, 50, 50]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("device", _devices())
+def test_large_atom_counts_match_float64(device):
+    """Above 32767 atoms kabsch and fit_rigid_motion agree with a float64 reference."""
+    gen = torch.Generator().manual_seed(9)
+    mobile = torch.randn(40_000, 3, generator=gen, dtype=torch.float32) * 30.0
+    rotation = so3_exp(torch.tensor([0.5, -0.9, 0.4]))
+    target = mobile @ rotation.T + torch.randn(40_000, 3, generator=gen)
+    found, _ = kabsch(mobile.to(device), target.to(device))
+    expected, _ = kabsch(mobile.double(), target.double())
+    assert torch.allclose(found.cpu().double(), expected, rtol=0.0, atol=2e-6)
+
+    fitted = fit_rigid_motion(target.to(device), mobile.to(device))
+    reference = fit_rigid_motion(target.double(), mobile.double())
+    assert torch.allclose(fitted.cpu().double(), reference, rtol=0.0, atol=1e-3)
+
+
+@pytest.mark.unit
+def test_fit_rigid_motion_on_collinear_atoms():
+    """The free rotation about a collinear set does not leak into the fit."""
+    along = torch.arange(6.0)[:, None] * torch.tensor([0.3, 0.5, 0.8]) + 40.0
+    spin = torch.tensor([0.2, -0.4, 0.1])
+    centred = along - along.mean(dim=0)
+    field = torch.linalg.cross(spin.expand_as(centred), centred, dim=-1)
+    fitted = fit_rigid_motion(field, along)
+    assert torch.allclose(fitted, field, atol=1e-5)

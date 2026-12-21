@@ -6,6 +6,8 @@ from typing import Optional
 
 import torch
 
+from torchref.utils.matmul import matmul
+
 #: Squared rotation-angle threshold below which :func:`so3_exp` uses its Taylor series.
 _SMALL_ANGLE_SQ = 1e-8
 
@@ -227,7 +229,7 @@ def kabsch(
         target_c = target.mean(dim=0)
         dm = mobile - mobile_c
         dt = target - target_c
-        cov = dt.T @ dm
+        cov = matmul(dt.T, dm)
     else:
         w = weights.to(device=out_device, dtype=out_dtype).reshape(-1)
         if w.shape[0] != mobile.shape[0]:
@@ -242,7 +244,7 @@ def kabsch(
         target_c = (w_norm.unsqueeze(1) * target).sum(dim=0)
         dm = mobile - mobile_c
         dt = target - target_c
-        cov = (dt * w_norm.unsqueeze(1)).T @ dm
+        cov = matmul((dt * w_norm.unsqueeze(1)).T, dm)
 
     # 3x3 SVD on CPU in float64: MPS lacks native SVD and float64, so move to
     # CPU before upcasting and downcast before moving back (autograd stays intact).
@@ -296,14 +298,18 @@ def fit_rigid_motion(
     v = f.mean(dim=0, keepdim=True)
     f_centred = f - v
 
-    # Solve the 3x3 inertia system on CPU in float64 for MPS compatibility and
-    # conditioning on collinear or single-atom inputs.
-    r64 = r.detach().cpu().to(dtype=torch.float64)  # dtype-ok: 3x3 inertia solve in f64 on CPU for conditioning and MPS
-    f64 = f_centred.detach().cpu().to(dtype=torch.float64)  # dtype-ok: 3x3 inertia solve in f64 on CPU for conditioning and MPS
-    r_sq_sum = (r64 * r64).sum()
-    inertia = r_sq_sum * torch.eye(3, dtype=torch.float64) - r64.T @ r64  # dtype-ok: 3x3 inertia solve in f64 on CPU for conditioning and MPS
-    torque = torch.linalg.cross(r64, f64, dim=-1).sum(dim=0)
-    omega = torch.linalg.lstsq(inertia, torque.unsqueeze(1)).solution.squeeze(1)
+    inertia = (r * r).sum() * torch.eye(3, dtype=out_dtype, device=out_device)
+    inertia = (inertia - matmul(r.T, r)).detach()
+    torque = torch.linalg.cross(r, f_centred, dim=-1).sum(dim=0).detach()
+
+    # The 3x3 solve runs on CPU in float64: MPS has no pinv. The cutoff drops the
+    # free rotation about a collinear set, whose inertia is rounding noise.
+    pinv = torch.linalg.pinv(
+        inertia.cpu().to(dtype=torch.float64),  # dtype-ok: 3x3 inertia solve on CPU
+        rtol=10 * torch.finfo(out_dtype).eps,
+        hermitian=True,
+    )
+    omega = pinv @ torque.cpu().to(dtype=torch.float64)  # dtype-ok: 3x3 inertia solve on CPU
     w = omega.to(dtype=out_dtype).to(device=out_device)
 
     rigid = v + torch.linalg.cross(w.unsqueeze(0).expand_as(r), r, dim=-1)
