@@ -16,7 +16,9 @@ import torch
 
 from torchref.experimental.mm import CrystalLayout, OpenMMAdapter
 from torchref.experimental.mm.adapter import DEFAULT_FORCEFIELD
+from torchref.model.context import atom_set
 from torchref.refinement.targets.base import ModelTarget
+from torchref.utils.caching import IdentityKey
 from torchref.utils.stats import (
     VERBOSITY_DEBUG,
     VERBOSITY_DETAILED,
@@ -80,8 +82,10 @@ class AmberTarget(ModelTarget):
 
     Notes
     -----
-    Rebuild the target after changing atom identities, order or connectivity;
-    coordinate changes need nothing. Every evaluation moves the coordinates to host
+    The OpenMM system follows the model's atom set: after
+    :meth:`~torchref.model.model.Model.add_atoms` or ``remove_atoms`` it is built
+    again on the next evaluation, with the options the target was made with.
+    Coordinate changes need nothing. Every evaluation moves the coordinates to host
     memory and the forces back. Above ``max_force`` the gradient is clipped rather than
     the exact derivative of the energy.
     """
@@ -107,47 +111,70 @@ class AmberTarget(ModelTarget):
         super().__init__(model=model)
         self._normalize = normalize_by_atoms
         self.layout_name = layout
-        self.adapter: Optional[OpenMMAdapter] = None
-        if model is None:
-            return
-        crystal = layout == "crystal"
-        self.adapter = OpenMMAdapter.from_model(
-            model,
-            layout=(
-                CrystalLayout.unit_cell(model.cell, model.spacegroup, cutoff)
-                if crystal
-                else None
-            ),
+        self._adapter_options = dict(
             forcefield=forcefield,
             charge_method=charge_method,
             residue_charges=residue_charges,
-            nonbonded="pme" if crystal else "cutoff",
             cutoff=cutoff,
             overlap_cutoff=overlap_cutoff,
             platform=platform,
             max_force=max_force,
         )
+        self._adapter: Optional[OpenMMAdapter] = None
+        self._adapter_key = IdentityKey()
+        # Built now rather than on the first evaluation, so a model AMBER cannot
+        # parameterise fails where the target is made.
+        self.adapter
+
+    @property
+    def adapter(self) -> Optional[OpenMMAdapter]:
+        """The OpenMM system over the model's present atoms; None without a model.
+
+        Built over the atom set the model has and built again once the model has
+        gained or lost atoms, which parameterises the whole system anew.
+        """
+        model = self._model
+        if model is None:
+            return None
+        if not self._adapter_key.matches(atom_set(model)):
+            crystal = self.layout_name == "crystal"
+            self._adapter = OpenMMAdapter.from_model(
+                model,
+                layout=(
+                    CrystalLayout.unit_cell(
+                        model.cell, model.spacegroup, self._adapter_options["cutoff"]
+                    )
+                    if crystal
+                    else None
+                ),
+                nonbonded="pme" if crystal else "cutoff",
+                **self._adapter_options,
+            )
+            self._adapter_key = IdentityKey(atom_set(model))
+        return self._adapter
 
     def forward(self) -> torch.Tensor:
         """AMBER energy in kJ/mol per asymmetric unit, per atom if normalised."""
-        if self.adapter is None:
+        adapter = self.adapter
+        if adapter is None:
             raise RuntimeError("AmberTarget was built without a model")
-        energy = self.adapter.energy(self._model.xyz()) / self.adapter.layout.n_copies
+        energy = adapter.energy(self._model.xyz()) / adapter.layout.n_copies
         if self._normalize:
-            energy = energy / self.adapter.n_model_atoms
+            energy = energy / adapter.n_model_atoms
         return energy
 
     def stats(self) -> Dict[str, "StatEntry"]:
         """Return target statistics for the logging pipeline."""
         with torch.no_grad():
             loss = self.forward().item()
-        n_atoms = self.adapter.n_model_atoms
+        adapter = self.adapter
+        n_atoms = adapter.n_model_atoms
         return {
             "loss": stat(loss, VERBOSITY_STANDARD),
             "energy_kJ_mol": stat(
                 loss * n_atoms if self._normalize else loss, VERBOSITY_DETAILED
             ),
             "n_atoms": stat(n_atoms, VERBOSITY_DEBUG),
-            "n_copies": stat(self.adapter.layout.n_copies, VERBOSITY_DEBUG),
-            "platform": stat(self.adapter.platform_name, VERBOSITY_DETAILED),
+            "n_copies": stat(adapter.layout.n_copies, VERBOSITY_DEBUG),
+            "platform": stat(adapter.platform_name, VERBOSITY_DETAILED),
         }
