@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Dict
 
 from torchref.base.targets.adp import adp_simu_math, adp_simu_aniso_math
 from torchref.config import get_int_dtype
+from torchref.utils.caching import IdentityKey
 from torchref.utils.stats import (
     VERBOSITY_DEBUG,
     VERBOSITY_DETAILED,
@@ -75,14 +76,15 @@ class ADPSimilarityTarget(ADPTarget):
         self._simu_sigma_aniso.fill_(value)
 
     def _get_pair_indices(self) -> torch.Tensor:
-        """Non-"all" bond origins concatenated into one (N, 2) SIMU pair list. Cached
-        after the first build, so a rebuilt bond list will not be picked up.
+        """Non-"all" bond origins concatenated into one (N, 2) SIMU pair list, kept
+        for as long as the model's restraints are the object it was built from.
         """
+        restraints = self.restraints
         cached = getattr(self, "_simu_pair_indices_cache", None)
-        if cached is not None:
+        if cached is not None and self._simu_pair_key.matches(restraints):
             return cached
         chunks = []
-        for origin, group in self.restraints.restraints.get("bond", {}).items():
+        for origin, group in restraints.restraints.get("bond", {}).items():
             if origin == "all":
                 continue
             idx_ = group.get("indices")
@@ -95,6 +97,7 @@ class ADPSimilarityTarget(ADPTarget):
                 0, 2, dtype=get_int_dtype(), device=self.model.xyz().device
             )
         self._simu_pair_indices_cache = cached
+        self._simu_pair_key = IdentityKey(restraints)
         return cached
 
     def forward(self) -> torch.Tensor:

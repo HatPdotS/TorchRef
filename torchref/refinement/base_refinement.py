@@ -12,6 +12,7 @@ from torch.nn import Module as nnModule
 from torchref._logging import TRACE, enabled, get_logger
 from torchref.config import get_debug_checks, get_int_dtype
 from torchref.io import ReflectionData
+from torchref.model.context import atom_set
 from torchref.model.model_ft import ModelFT
 from torchref.refinement.logger import Logger
 from torchref.refinement.loss_state import LossState
@@ -30,6 +31,7 @@ from torchref.refinement.targets.xray import create_xray_target
 from torchref.refinement.weighting import ManualWeighting
 from torchref.scaling.scaler import Scaler
 from torchref.scaling.scaler_base import DEFAULT_SCALE_TARGET
+from torchref.utils.caching import IdentityKey
 from torchref.utils.debug_utils import DebugMixin
 from torchref.utils.device_mixin import DeviceMixin
 from torchref.utils.device_resolution import resolve_device
@@ -287,6 +289,7 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
 
         # Persistent state and logger (created lazily)
         self._loss_state: Optional[LossState] = None
+        self._loss_leaves_key = IdentityKey()
         self._logger: Optional[Logger] = None
 
         # Static weighting scheme holding the default group base weights. This
@@ -705,9 +708,20 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
     def loss_state(self) -> LossState:
         """The persistent :class:`~torchref.refinement.loss_state.LossState`, created on
         first access and reused across refinement cycles (targets registered once,
-        weights re-applied)."""
+        weights re-applied).
+
+        Targets hold the model and keep their own per-atom state current, so the
+        state survives a change of the model's atom set (:meth:`Model.add_atoms
+        <torchref.model.model.Model.add_atoms>`, ``remove_atoms``, ``solvate``) with
+        its weights and logger. Only the parameter leaves it probed belong to the
+        atoms that were there before, and are probed again: one forward per target.
+        """
         if self._loss_state is None:
             self._loss_state = self._create_loss_state()
+            self._loss_leaves_key = IdentityKey(atom_set(self.model))
+        elif not self._loss_leaves_key.matches(atom_set(self.model)):
+            self._loss_leaves_key = IdentityKey(atom_set(self.model))
+            self._loss_state.refresh_loss_leaves()
         return self._loss_state
 
     @property

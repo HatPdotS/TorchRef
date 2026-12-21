@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Dict
 
 from torchref._logging import enabled, get_logger
 from torchref.base.targets.adp import adp_locality_aniso_math
+from torchref.model.context import atom_set
+from torchref.utils.caching import IdentityKey
 from torchref.utils.stats import (
     VERBOSITY_DEBUG,
     VERBOSITY_DETAILED,
@@ -74,6 +76,8 @@ class ADPLocalityTarget(ADPTarget):
         self._neighbor_distances = None  # (N, k_neighbors)
         # The coordinates the list was built from, which maintenance() compares against.
         self._neighbor_xyz = None  # (N, 3)
+        # The atom set it indexes: a model whose atoms changed has another.
+        self._neighbor_key = IdentityKey()
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         """Accept checkpoints that store ``_k_neighbors``/``_correlation_length`` as
@@ -152,6 +156,7 @@ class ADPLocalityTarget(ADPTarget):
         self._neighbor_indices = torch.from_numpy(all_neighbor_idx).to(device)
         self._neighbor_distances = torch.from_numpy(all_neighbor_dist).to(device)
         self._neighbor_xyz = xyz.detach().clone()
+        self._neighbor_key = IdentityKey(atom_set(self.model))
 
         if all_neighbor_dist.size and enabled(log, logging.DEBUG):
             log.debug(
@@ -185,8 +190,9 @@ class ADPLocalityTarget(ADPTarget):
         recompute_neighbors : bool, optional
             Rebuild the k-nearest-neighbor list before evaluating the loss.
             Default is False; the list is also rebuilt automatically when no
-            cache exists or it lives on a different device than the model, and by
-            :meth:`maintenance` once the coordinates move.
+            cache exists, it lives on a different device than the model or the model's
+            atom set has changed, and by :meth:`maintenance` once the
+            coordinates move.
 
         Returns
         -------
@@ -194,9 +200,11 @@ class ADPLocalityTarget(ADPTarget):
             Scalar loss (the summed weighted squared log-B differences).
         """
         model_device = self.model.xyz().device
-        cache_stale = (
-            self._neighbor_indices is not None
-            and self._neighbor_indices.device != model_device
+        # A list built over another atom set indexes the wrong atoms, even at the
+        # same atom count.
+        cache_stale = self._neighbor_indices is not None and (
+            self._neighbor_indices.device != model_device
+            or not self._neighbor_key.matches(atom_set(self.model))
         )
         if recompute_neighbors or self._neighbor_indices is None or cache_stale:
             self._build_neighbor_list()
