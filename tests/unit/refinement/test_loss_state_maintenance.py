@@ -1,113 +1,138 @@
-"""Unit tests for LossState.maintenance() and shared-restraints deduplication."""
-
-from __future__ import annotations
-
-from pathlib import Path
-from unittest.mock import patch
+"""``LossState.maintenance()`` runs the hook of every target, whatever they share."""
 
 import pytest
 import torch
 
 from torchref.model import Model
 from torchref.refinement.loss_state import LossState
+from torchref.refinement.targets.adp import ADPLocalityTarget
 from torchref.refinement.targets.geometry import NonBondedTarget
 
-_FILES = Path(__file__).resolve().parents[2] / "files"
 
+class _CountingTarget:
+    """Callable target that counts its maintenance calls."""
 
-class _DummyTarget:
-    """Minimal callable target tracking maintenance invocations."""
-
-    def __init__(self, restraints=None):
+    def __init__(self, parameter, restraints=None):
+        self.parameter = parameter
         self.restraints = restraints
         self.calls = 0
 
     def __call__(self):
-        return torch.tensor(0.0)
+        return (self.parameter**2).sum()
 
     def maintenance(self):
         self.calls += 1
 
 
+def _models_on_one_context(pdb_dir):
+    """Two 1DAW models on one ``ModelContext``, and so on one ``Restraints``."""
+    first = Model(device=torch.device("cpu")).load_pdb(str(pdb_dir / "1DAW.pdb"))
+    first.restraints
+    second = Model(device=torch.device("cpu"))
+    second.ctx = first.ctx
+    second._install_parameters(first._current_values())
+    assert second.restraints is first.restraints
+    return first, second
+
+
+def _move(model, distance):
+    """Move every atom by ``distance`` Å in its own random direction."""
+    params = model.xyz.refinable_params
+    generator = torch.Generator().manual_seed(0)
+    step = torch.randn(params.shape, generator=generator, dtype=params.dtype)
+    with torch.no_grad():
+        params.add_(distance * step / step.norm(dim=-1, keepdim=True))
+
+
+def _pairs(restraints):
+    """The VDW pair list as a set of (atom, atom, operation, cell offset) rows."""
+    vdw = restraints.restraints["vdw"]
+    rows = torch.cat(
+        [vdw["indices"], vdw["symop_indices"][:, None], vdw["cell_offsets"]], dim=1
+    )
+    return set(map(tuple, rows.tolist()))
+
+
 @pytest.mark.unit
-def test_loss_state_maintenance_runs_and_filters_by_prefix():
-    """LossState.maintenance() invokes target hooks and honours prefix filtering."""
+def test_prefix_selects_the_targets_by_key():
+    parameter = torch.nn.Parameter(torch.ones(1))
+    xray, geometry = _CountingTarget(parameter), _CountingTarget(parameter)
     state = LossState(device=torch.device("cpu"))
-    t_xray = _DummyTarget()
-    t_geo = _DummyTarget()
-    state.register_target("xray", t_xray, probe=False)
-    state.register_target("geometry/nonbonded", t_geo, probe=False)
+    state.register_target("xray", xray, probe=False)
+    state.register_target("geometry/nonbonded", geometry, probe=False)
 
     state.maintenance(prefix="geometry/")
-    assert t_geo.calls == 1
-    assert t_xray.calls == 0
+    assert (xray.calls, geometry.calls) == (0, 1)
 
     state.maintenance()
-    assert t_geo.calls == 2
-    assert t_xray.calls == 1
+    assert (xray.calls, geometry.calls) == (1, 2)
 
 
 @pytest.mark.unit
-def test_loss_state_maintenance_deduplicates_shared_restraints_no_thrashing():
-    """Targets sharing one Restraints object refresh once per pass and never thrash."""
-    device = torch.device("cpu")
-    m0 = Model(device=device).load_pdb(str(_FILES / "pdb" / "1DAW.pdb"))
-    # Trigger lazy restraint build at the starting coordinates
-    _ = m0.restraints
-    # Build a second model sharing m0's ModelContext (and therefore its Restraints)
-    m1 = Model(device=device)
-    m1.ctx = m0.ctx
-    m1._install_parameters(m0._current_values())
+def test_run_maintains_every_target_on_shared_restraints():
+    parameter = torch.nn.Parameter(torch.ones(1))
+    shared = object()
+    targets = [_CountingTarget(parameter, shared) for _ in range(2)]
+    state = LossState(device=torch.device("cpu"))
+    for i, target in enumerate(targets):
+        state.register_target(f"geometry/{i}", target, probe=False)
 
-    # Move m0 by 2.0 A (triggers rebuild once) and m1 by 5.0 A (differs from m0 by 3.0 A)
-    with torch.no_grad():
-        m0.xyz.refinable_params.add_(2.0)
-        m1.xyz.refinable_params.add_(5.0)
+    state.run(torch.optim.SGD([parameter], lr=0.1), nsteps=1, log=False)
 
-    state = LossState(device=device)
-    state.register_target("geometry/model_0/nonbonded", NonBondedTarget(m0), probe=False)
-    state.register_target("geometry/model_1/nonbonded", NonBondedTarget(m1), probe=False)
-
-    with patch.object(
-        m0.restraints,
-        "rebuild_vdw_restraints",
-        wraps=m0.restraints.rebuild_vdw_restraints,
-    ) as spy:
-        state.maintenance()
-        assert spy.call_count == 1
-        # Second pass at the same coordinates must not thrash against m1
-        state.maintenance()
-        assert spy.call_count == 1
+    assert [target.calls for target in targets] == [1, 1]
 
 
 @pytest.mark.unit
-def test_loss_state_maintenance_refreshes_independent_restraints_separately():
-    """Two models with separate Restraints objects both rebuild when both drift."""
-    device = torch.device("cpu")
-    m0 = Model(device=device).load_pdb(str(_FILES / "pdb" / "1DAW.pdb"))
-    m1 = m0.copy()
-    assert m0.restraints is not m1.restraints
+def test_target_owned_cache_is_refreshed_on_shared_restraints(pdb_dir):
+    """The k-NN list belongs to each ADP locality target, not to the restraints."""
+    models = _models_on_one_context(pdb_dir)
+    targets = [ADPLocalityTarget(model) for model in models]
+    state = LossState(device=torch.device("cpu"))
+    for i, target in enumerate(targets):
+        target()
+        state.register_target(f"adp/{i}/locality", target, probe=False)
 
-    with torch.no_grad():
-        m0.xyz.refinable_params.add_(2.5)
-        m1.xyz.refinable_params.add_(2.5)
+    _move(models[1], 3.0)
+    state.maintenance()
 
-    state = LossState(device=device)
-    state.register_target("geometry/model_0/nonbonded", NonBondedTarget(m0), probe=False)
-    state.register_target("geometry/model_1/nonbonded", NonBondedTarget(m1), probe=False)
+    for model, target in zip(models, targets):
+        fresh = ADPLocalityTarget(model)
+        fresh()
+        assert torch.equal(target._neighbor_indices, fresh._neighbor_indices)
+        assert torch.equal(target._neighbor_distances, fresh._neighbor_distances)
 
-    with (
-        patch.object(
-            m0.restraints,
-            "rebuild_vdw_restraints",
-            wraps=m0.restraints.rebuild_vdw_restraints,
-        ) as spy0,
-        patch.object(
-            m1.restraints,
-            "rebuild_vdw_restraints",
-            wraps=m1.restraints.rebuild_vdw_restraints,
-        ) as spy1,
-    ):
-        state.maintenance()
-        assert spy0.call_count == 1
-        assert spy1.call_count == 1
+
+@pytest.mark.unit
+def test_shared_pair_list_follows_whichever_model_moved(pdb_dir):
+    """Drift of a model registered after the first one still rebuilds the list."""
+    models = _models_on_one_context(pdb_dir)
+    state = LossState(device=torch.device("cpu"))
+    for i, model in enumerate(models):
+        state.register_target(f"geometry/{i}/vdw", NonBondedTarget(model), probe=False)
+
+    _move(models[1], 3.0)
+    xyz = models[1].xyz().detach()
+    expected = models[1].restraints.copy()
+    before = _pairs(expected)
+    expected.rebuild_vdw_restraints(xyz)
+    assert _pairs(expected) - before, "the move must create contacts"
+
+    state.maintenance()
+
+    assert _pairs(models[1].restraints) == _pairs(expected)
+
+
+@pytest.mark.unit
+def test_separate_restraints_are_each_rebuilt(pdb_dir):
+    first = Model(device=torch.device("cpu")).load_pdb(str(pdb_dir / "1DAW.pdb"))
+    models = (first, first.copy())
+    assert models[0].restraints is not models[1].restraints
+    state = LossState(device=torch.device("cpu"))
+    for i, (model, distance) in enumerate(zip(models, (2.0, 3.0))):
+        state.register_target(f"geometry/{i}/vdw", NonBondedTarget(model), probe=False)
+        _move(model, distance)
+
+    state.maintenance()
+
+    for model in models:
+        assert torch.equal(model.restraints._last_vdw_build_xyz, model.xyz().detach())

@@ -522,11 +522,12 @@ class LossState(DeviceMovementMixin):
         :class:`~torchref.refinement.targets.xray.SigmaAXrayTarget` can refresh
         stale pair lists and error estimates.
 
-        Targets of the same class that share a single
-        :class:`~torchref.topology.restraints.Restraints` instance (for example,
-        ensemble members built on one shared ``ModelContext``) are maintained
-        once per shared restraint object per call so a shared pair list is not
-        rebuilt repeatedly against different conformers in the same pass.
+        Every hook runs, because each target checks its own state against its own
+        model. Models built on one shared ``ModelContext`` also share one VDW pair
+        list, which holds the contacts of a single conformer: when they differ by more
+        than ``NonBondedTarget``'s ``rebuild_threshold``, each hook rebuilds the list
+        in turn and it ends up built from the last one, so give such models separate
+        contexts (:meth:`Model.copy() <torchref.model.model.Model.copy>`).
 
         Parameters
         ----------
@@ -534,20 +535,12 @@ class LossState(DeviceMovementMixin):
             When given, only targets whose registered key starts with
             ``prefix`` (e.g. ``"geometry/"``) are maintained.
         """
-        seen_restraints: Set[tuple] = set()
         for name, target in self.targets.items():
             if prefix is not None and not name.startswith(prefix):
                 continue
             maint = getattr(target, "maintenance", None)
-            if not callable(maint):
-                continue
-            restraints = getattr(target, "restraints", None)
-            if restraints is not None:
-                key = (type(target), id(restraints))
-                if key in seen_restraints:
-                    continue
-                seen_restraints.add(key)
-            maint()
+            if callable(maint):
+                maint()
 
     def step(
         self, optimizer: torch.optim.Optimizer, *args, **kwargs
