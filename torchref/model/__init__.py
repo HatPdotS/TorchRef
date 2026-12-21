@@ -11,6 +11,10 @@ mixtures by timepoint (``_SharedMixedModel`` is its non-re-registering variant).
 parametrizations :class:`~torchref.model.parameter_wrappers.MixedTensor` (with its
 ``Positive`` / ``Cholesky`` / ``Occupancy`` subclasses) and
 :class:`~torchref.model.rigid_xyz.RigidXYZTensor` decide which parameters are refinable.
+
+:mod:`torchref.model.picking` picks sites for a model from maps computed elsewhere
+(water oxygens, behind :meth:`ModelFT.solvate`); :class:`WaterPickingRules` is
+re-exported, the pickers and :class:`~torchref.model.picking.WaterPicks` are not.
 """
 
 from torchref.model.sf_fft import SfFFT
@@ -26,6 +30,7 @@ from torchref.model.parameter_wrappers import (
     PositiveMixedTensor,
 )
 from torchref.model.model_collection import ModelCollection, _SharedMixedModel
+from torchref.model.picking import WaterPickingRules
 from torchref.model.rigid_xyz import RigidXYZTensor
 
 __all__ = [
@@ -42,4 +47,5 @@ __all__ = [
     "ModelCollection",
     "_SharedMixedModel",
     "RigidXYZTensor",
+    "WaterPickingRules",
 ]
