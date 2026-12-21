@@ -36,6 +36,7 @@ from ._util import _scale_fcalc
 if TYPE_CHECKING:
     from torchref.io.datasets.collection import DatasetCollection
     from torchref.model.model_collection import ModelCollection
+    from torchref.refinement.model_error_estimation.sigma_a import TwinMates
     from torchref.scaling.scaler_base import ScalerBase
 
 
@@ -77,7 +78,9 @@ class CollectionSigmaALossInputs(NamedTuple):
     :class:`~torchref.refinement.targets.xray.sigma_a.SigmaALossInputs`. ``beta`` and
     ``epsilon`` live on the **common HKL**, shape ``(n_hkl,)``, and broadcast over the
     dataset axis: they are fitted once on the pooled free reflections of every data-model
-    pair, so one per-reflection variance serves every member.
+    pair, so one per-reflection variance serves every member. ``beta_model`` is ``beta``
+    without the measurement variance. ``twin`` holds a twinned row's two domains,
+    amplitudes ``(N, n_hkl)``.
 
     The two shapes never mix, because each class pairs its own ``_loss_inputs`` with its
     own ``_per_refl``.
@@ -91,6 +94,8 @@ class CollectionSigmaALossInputs(NamedTuple):
     centric: torch.Tensor = None
     beta: torch.Tensor = None
     epsilon: torch.Tensor = None
+    beta_model: torch.Tensor = None
+    twin: "TwinMates" = None
 
 
 class CollectionSigmaDLossInputs(NamedTuple):

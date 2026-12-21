@@ -435,6 +435,7 @@ def twin_moment_match(
     centric1: torch.Tensor,
     centric2: torch.Tensor,
     twin_fraction: float,
+    self_mapped: torch.Tensor,
 ):
     """One Rice ``(A', Sigma')`` with the moments of a two-domain twin's true intensity.
 
@@ -457,6 +458,10 @@ def twin_moment_match(
         centric zone onto an acentric one.
     twin_fraction : float
         ``a`` in ``[0, 0.5]``.
+    self_mapped : torch.Tensor
+        Bool, ``T h`` is symmetry-equivalent to ``h``. There ``J1`` and ``J2`` are one
+        number rather than independent draws, ``J = J1`` whatever ``a`` is, and
+        ``(A1, S1)`` is returned.
 
     Returns
     -------
@@ -489,4 +494,7 @@ def twin_moment_match(
     # The floor keeps A' = D**0.25 differentiable; below it the match is the Wilson
     # limit (A' -> 0, S' -> m), reached only for reflections ~1e-6 of their own mean.
     root = torch.sqrt(torch.clamp(D, min=(1e-6 * m.detach()) ** 2))
-    return torch.sqrt(root), v / (k * (m + root))
+    return (
+        torch.where(self_mapped, A1, torch.sqrt(root)),
+        torch.where(self_mapped, S1, v / (k * (m + root))),
+    )

@@ -78,6 +78,13 @@ and ``T h``, and evaluate ``ml_i`` (respectively Read MLF) on that. The match is
 differs by a median of 0.01–0.05 per reflection, against 0.04–0.24 for a Rice about the
 root of the mixed intensity. The other rows refuse a twin law.
 
+Both :math:`\alpha` and the model-error variance are per domain: the free-set estimator
+scores each candidate through the same match. A Rice fitted straight to twinned
+amplitudes would find an error up to two times too small, which the match would then
+reduce again. The measurement error belongs to the mixed observation and is never
+averaged over the domains. Reflections the law maps onto their own equivalents carry one
+structure factor in both domains and keep the untwinned likelihood.
+
 The match takes the two domains' model errors as independent. Errors that ``h`` and
 ``T h`` share -- an unfitted scale or solvent model, both functions of resolution only --
 do not average out in the mixture, and while they dominate, the matched variance is too

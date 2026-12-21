@@ -3,8 +3,10 @@
 Pinned: at ``a = 0`` the twinned scaler reproduces ``difference_i`` and the absolute
 ``ml`` channel (``ml_twin`` against ``ml``), loss and gradient; at ``a > 0`` the loss
 changes and the gradient still reaches the light model; every dataset's scaled amplitude
-is the root of its twin-mixed intensity; ``ml_twin`` refuses an untwinned scaler and the
-two-moment path refuses a twin; difference-refine's scaler setup masks unmeasured mates
+is the root of its twin-mixed intensity; ``ml_twin`` matches the domains at the model
+error alone and adds the measurement variance to the mixture; it refuses an untwinned
+scaler and the two-moment path refuses a twin; difference-refine's scaler setup masks
+unmeasured mates
 and closes every dataset's free set; the pooled fraction estimate stays small on
 untwinned data and is applied to the scaler, unless it is flagged as the law's other
 setting; and the weight calibration's log line names the calibrated row.
@@ -17,6 +19,8 @@ the masking check needs.
 import pytest
 import torch
 
+from torchref.base.targets.xray_likelihoods import rice_per_refl
+from torchref.base.targets.xray_ml_intensity import twin_moment_match
 from torchref.refinement.targets.collection import (
     CollectionDifferenceIntensityTarget,
     CollectionDifferenceTarget,
@@ -106,6 +110,29 @@ def test_scaled_amplitude_is_twinned(pair):
     # atol for the two model evaluations, which an accelerator does not repeat bit for bit.
     atol = 1e-5 * float(amp0.mean())
     torch.testing.assert_close(amp, expected, rtol=1e-5, atol=atol)
+
+
+def test_measurement_variance_is_not_averaged_over_the_domains(pair):
+    dc, mc = pair
+    scaler = _scaler(dc, mc)
+    index = CollectionTwinScaler.convert(scaler).set_twin(LAW, 0.4).index
+    target = CollectionMLTwinTarget(dc, mc, scaler=scaler)
+    with torch.no_grad():
+        ctx = target._loss_inputs()
+        got = target._per_refl(ctx)
+        own = index == torch.arange(len(index), device=index.device)
+        A, eps, c = ctx.twin.F_own, ctx.epsilon, ctx.centric
+        S = (eps * ctx.beta_model).expand_as(A)
+        c2 = c.expand_as(A)
+        A_t, S_t = twin_moment_match(
+            A, A[:, index], S, S[:, index], c2, c2[:, index], 0.4, own
+        )
+        noise = eps * (ctx.beta - ctx.beta_model)
+        expected = rice_per_refl(ctx.obs, A_t, S_t + noise, c)
+    assert bool((noise > 0).all())
+    ok = torch.isfinite(expected) & ctx.mask
+    assert int(ok.sum()) > 1000
+    torch.testing.assert_close(got[ok], expected[ok], rtol=1e-3, atol=1e-3)
 
 
 def test_refusals(pair):

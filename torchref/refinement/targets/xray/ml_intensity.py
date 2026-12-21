@@ -1,18 +1,14 @@
 """``--xray-mode ml_i``: the intensity ML target, marginalising the intensity error."""
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 import torch
 
-from torchref.base.targets.xray_likelihoods import complex_var_from_beta
-from torchref.base.targets.xray_ml_intensity import (
-    ml_intensity_nll_per_refl,
-    twin_moment_match,
-)
+from torchref.base.targets.xray_ml_intensity import ml_intensity_nll_per_refl
+from torchref.refinement.model_error_estimation.sigma_a import TwinMates
 
 from .ml_full import MLFullXrayTarget
 from .observable import IntensityObservableMixin
-from .sigma_a import SigmaALossInputs
 
 
 class MLIntensityXrayTarget(IntensityObservableMixin, MLFullXrayTarget):
@@ -61,22 +57,6 @@ class MLIntensityXrayTarget(IntensityObservableMixin, MLFullXrayTarget):
         )
 
 
-@dataclass(frozen=True)
-class _TwinLossInputs(SigmaALossInputs):
-    """:class:`SigmaALossInputs` plus each reflection's twin mate, compact on ``sub``.
-
-    ``A_own``/``A_mate`` are the per-domain centres ``alpha |F_calc|`` at ``h`` and at
-    ``T h``, ``S_mate`` and ``centric_mate`` the mate's variance and parity, ``a`` the
-    twin fraction. ``Sigma`` and ``centric`` are the reflection's own.
-    """
-
-    A_own: torch.Tensor = None
-    A_mate: torch.Tensor = None
-    S_mate: torch.Tensor = None
-    centric_mate: torch.Tensor = None
-    a: float = 0.0
-
-
 class MLIntensityTwinXrayTarget(MLIntensityXrayTarget):
     """``ml_i`` for a two-domain twin: the twinned true intensity, moment-matched.
 
@@ -87,9 +67,9 @@ class MLIntensityTwinXrayTarget(MLIntensityXrayTarget):
     replaces the mixture by the one Rice with its mean and variance, and the ``ml_i``
     likelihood is evaluated on that, at ``ml_i``'s cost. Exact at ``a = 0``.
 
-    ``alpha`` and ``beta`` come from the shared estimator fed the twinned amplitude
-    the scaler returns. That prediction has the mixture's mean, which is what the
-    estimator fits, so ``beta`` estimates the per-domain model error.
+    ``alpha`` and ``beta_model`` are the shared estimator's, fitted per domain through
+    the same moment match; see
+    :class:`~torchref.refinement.model_error_estimation.sigma_a.TwinMates`.
 
     Raises
     ------
@@ -100,34 +80,31 @@ class MLIntensityTwinXrayTarget(MLIntensityXrayTarget):
 
     supports_twinning = True
 
-    def _loss_inputs(self, fcalc=None, sub=None) -> _TwinLossInputs:
-        """The parent's inputs, plus the mates' centres, variances and parities."""
-        ctx = super()._loss_inputs(fcalc=fcalc, sub=sub)
+    def _twin_mates(self, fcalc) -> TwinMates:
+        """Each reflection's untwinned amplitudes at ``h`` and ``T h``."""
         scaler = self._scaler
         if not hasattr(scaler, "untwinned"):
             raise TypeError(
                 f"{type(self).__name__} needs a TwinScaler (set a twin law), got "
                 f"{type(scaler).__name__}; use 'ml_i' for untwinned data"
             )
-        if fcalc is None:
-            fcalc = self.get_fcalc()
-        dtype, est, sub, idx = ctx.F_obs.dtype, ctx.est, ctx.sub, scaler.twin_index
-        A_full = scaler.untwinned(fcalc).abs().to(dtype) * est.alpha.to(dtype)
-        eps = est.epsilon.to(dtype) if est.epsilon is not None else None
-        S_full = complex_var_from_beta(self._model_error(est).to(dtype), eps)
-        return _TwinLossInputs(
-            **{f: getattr(ctx, f) for f in SigmaALossInputs.__dataclass_fields__},
-            A_own=sub.select(A_full),
-            A_mate=sub.select(A_full[idx]),
-            S_mate=sub.select(S_full[idx]),
-            centric_mate=sub.select(self._data.centric[idx]),
-            a=scaler.twin_fraction,
+        F = scaler.untwinned(self.get_fcalc() if fcalc is None else fcalc).abs()
+        return TwinMates.from_index(
+            F,
+            self._data.centric,
+            self._geom()[0].to(F.dtype),
+            scaler.twin_index,
+            scaler.twin_fraction,
         )
 
-    def _per_refl(self, ctx: _TwinLossInputs) -> torch.Tensor:
+    def _per_refl(self, ctx) -> torch.Tensor:
         """``ml_i``'s likelihood at the moment-matched centre and variance."""
-        A, S = twin_moment_match(
-            ctx.A_own, ctx.A_mate, ctx.Sigma, ctx.S_mate,
-            ctx.centric, ctx.centric_mate, ctx.a,
+        est, dtype, index = ctx.est, ctx.F_calc.dtype, self._scaler.twin_index
+        A, S = ctx.twin.map(ctx.sub.select).match(
+            ctx.compact(est.alpha),
+            ctx.compact(est.beta_model),
+            ctx.compact(est.epsilon),
+            ctx.centric,
+            mate=(ctx.compact(est.alpha[index]), ctx.compact(est.beta_model[index])),
         )
-        return super()._per_refl(replace(ctx, F_calc=A, Sigma=S))
+        return super()._per_refl(replace(ctx, F_calc=A.to(dtype), Sigma=S.to(dtype)))
