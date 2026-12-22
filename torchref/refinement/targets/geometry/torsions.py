@@ -16,6 +16,7 @@ from .base import GeometryTarget
 
 if TYPE_CHECKING:
     from torchref.model.model import Model
+    from torchref.topology.restraints import Restraints
 
 
 def _von_mises_nll(deviations_rad, sigmas_deg):
@@ -32,6 +33,29 @@ def _von_mises_nll(deviations_rad, sigmas_deg):
 
     log_prob = kappa * torch.cos(deviations_rad) - log_i0_kappa - log_2pi
     return -log_prob
+
+
+def _unimodal_torsion_nll(
+    restraints: "Restraints", xyz: torch.Tensor, group: Dict[str, torch.Tensor]
+) -> torch.Tensor:
+    """Summed unimodal von Mises NLL of one torsion group; ``restraints`` supplies the
+    periodicity folding."""
+    from torchref.base.targets._dispatch import use_triton
+
+    if use_triton(xyz):
+        from torchref.base.targets.triton.torsion import (
+            torsion_unimodal_full_math_triton,
+        )
+
+        return torsion_unimodal_full_math_triton(
+            xyz,
+            group["indices"],
+            group["references"],
+            group["sigmas"],
+            group["periods"],
+        )
+    deviations_rad, sigmas_deg = restraints.torsion_deviations_with_sigmas(xyz, group)
+    return _von_mises_nll(deviations_rad, sigmas_deg).sum()
 
 
 class TorsionTarget(GeometryTarget):
@@ -73,7 +97,6 @@ class TorsionTarget(GeometryTarget):
     def forward(self) -> torch.Tensor:
         """Summed torsion NLL: unimodal for ordinary torsions, cis/trans for omega."""
         from torchref.base.targets.torsion import torsion_omega_math
-        from torchref.base.targets._dispatch import use_triton
         xyz = self.model.xyz()
         device = xyz.device
         # Allocated on device, not from a Python float: keeps this capture-safe.
@@ -81,23 +104,8 @@ class TorsionTarget(GeometryTarget):
 
         # --- Intra-residue + disulfide torsions (unimodal von Mises) ---
         tdata = self._restraint_group("torsion", "all")
-        if tdata is not None and use_triton(xyz):
-            from torchref.base.targets.triton.torsion import (
-                torsion_unimodal_full_math_triton,
-            )
-
-            total = total + torsion_unimodal_full_math_triton(
-                xyz,
-                tdata["indices"],
-                tdata["references"],
-                tdata["sigmas"],
-                tdata["periods"],
-            )
-        elif tdata is not None:
-            deviations_rad, sigmas_deg = self.restraints.torsion_deviations_with_sigmas(
-                xyz
-            )
-            total = total + _von_mises_nll(deviations_rad, sigmas_deg).sum()
+        if tdata is not None:
+            total = total + _unimodal_torsion_nll(self.restraints, xyz, tdata)
 
         # --- Omega torsions (cis/trans mixture) — dispatch through
         # torsion_omega_math, which routes to Triton on CUDA fp32.

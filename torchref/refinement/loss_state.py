@@ -505,15 +505,42 @@ class LossState(DeviceMovementMixin):
         # pair list when atoms have drifted too far since the last
         # build). Targets that don't care inherit the no-op default
         # from ``Target.maintenance``.
-        for target in self.targets.values():
-            maint = getattr(target, "maintenance", None)
-            if callable(maint):
-                maint()
+        self.maintenance()
 
         if log:
             self.aggregate(log_values=True)
 
         return last_loss["val"]
+
+    def maintenance(self, *, prefix: Optional[str] = None) -> None:
+        """Run every registered target's ``maintenance()`` hook.
+
+        Called automatically at the end of :meth:`run`, and exposed for callers
+        driving :meth:`aggregate` from an external optimisation or sampling loop
+        so targets such as
+        :class:`~torchref.refinement.targets.geometry.NonBondedTarget` and
+        :class:`~torchref.refinement.targets.xray.SigmaAXrayTarget` can refresh
+        stale pair lists and error estimates.
+
+        Every hook runs, because each target checks its own state against its own
+        model. Models built on one shared ``ModelContext`` also share one VDW pair
+        list, which holds the contacts of a single conformer: when they differ by more
+        than ``NonBondedTarget``'s ``rebuild_threshold``, each hook rebuilds the list
+        in turn and it ends up built from the last one, so give such models separate
+        contexts (:meth:`Model.copy() <torchref.model.model.Model.copy>`).
+
+        Parameters
+        ----------
+        prefix : str, optional
+            When given, only targets whose registered key starts with
+            ``prefix`` (e.g. ``"geometry/"``) are maintained.
+        """
+        for name, target in self.targets.items():
+            if prefix is not None and not name.startswith(prefix):
+                continue
+            maint = getattr(target, "maintenance", None)
+            if callable(maint):
+                maint()
 
     def step(
         self, optimizer: torch.optim.Optimizer, *args, **kwargs
