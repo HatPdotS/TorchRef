@@ -45,7 +45,7 @@ def _triton_marginal(obs, sigma, Fc, Sigma, obs_power, centric, n_quad, n_sigma)
 
 
 def _portable_quadrature(obs, sigma, Fc, Sigma, obs_power, centric, n_quad, n_sigma):
-    """Eager quadrature; acentric ``ml_full`` compiles under ``TORCHREF_COMPILE_TARGETS``."""
+    """Eager quadrature of acentric ``ml_full`` or of either parity of ``ml_i``."""
     if obs_power == 1:
         from .xray_ml_full import _acentric_nll_portable
 

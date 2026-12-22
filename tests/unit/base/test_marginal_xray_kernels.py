@@ -14,7 +14,6 @@ import numpy as np
 import pytest
 import torch
 
-import torchref.config as cfg
 from torchref.base.targets import _marginal, native_xray_ml
 from torchref.base.targets import xray_ml_full as F
 from torchref.base.targets import xray_ml_intensity as K
@@ -372,19 +371,6 @@ def test_a_failing_metal_kernel_degrades_with_a_warning(monkeypatch):
     with pytest.warns(TorchRefDegradationWarning, match="mps_metal.*launch failed"):
         got = K.acentric_intensity_nll(*x)
     torch.testing.assert_close(got, expected, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("name", KERNELS)
-def test_the_compile_switch_does_not_change_the_backend(name, recorded, monkeypatch):
-    """``TORCHREF_COMPILE_TARGETS`` is about how the portable row runs, so it leaves a
-    device with a fused kernel on that kernel, for both targets alike."""
-    row = _kernel(name)
-    monkeypatch.setattr(cfg.compile_targets, "_value", True)
-    # The recorder runs the base row; keep that from compiling.
-    monkeypatch.setattr(F, "_compiled_acentric", lambda key: None)
-    F.acentric_nll(*_typical_f32(1, row.device))
-    K.acentric_intensity_nll(*_typical_f32(2, row.device))
-    assert recorded == [name] * 2
 
 
 @pytest.mark.parametrize("obs_power,centric", LIKELIHOODS)
