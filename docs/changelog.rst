@@ -14,14 +14,7 @@ Unreleased
 - Fixed ``Model.rotate`` and the molecular-replacement pipeline's oriented search model leaving anisotropic ADPs unrotated: ``U`` now turns with the coordinates, ``U' = R U R^T``
 - Fixed float32 accuracy loss in the fast rotation function's spherical Bessel table near the zeros of ``j_0``: it normalises on ``j_0`` or ``j_1``, whichever is larger
 - Fixed ``fast_translation_function`` failing when the candidate's ``h_R`` is not on the default device
-- Added the intensity maximum-likelihood target ``--xray-mode ml_i``: the Rice model error of ``ml_full`` with the measurement error a Gaussian on the observed intensity, so negative intensities are fitted as measured and no French-Wilson amplitude enters the likelihood
 - Faster VDW pair-list builds for models with many alternates or with atoms spread over the cell: the search skips symmetry images out of reach of the model and pairs between different altlocs
-- Twin refinement for two-domain (pseudo-)merohedral twins, owned by the scaler (``TwinScaler``, ``CollectionTwinScaler``): ``--twin-law``, ``--twin-fraction``, ``--refine-twin-fraction`` in ``torchref.refine`` and ``torchref.difference-refine``, or ``Refinement(twin_law=...)``. Every loss, R-factor and scale fit sees the twinned prediction; the Gaussian and least-squares rows need nothing more, and the new ``ml_i_twin`` row (and the collection ``ml_twin`` channel) moment-match the two domains' Rice densities. A law starting with ``-`` is accepted as given
-- Under a twin law the free set is closed by default (a work reflection whose mate is free becomes free; ``--keep-free-set`` keeps the input set), and ``torchref.uniform-rfree --twin-law`` and ``ReflectionData.generate_rfree_flags(twin_law=...)`` draw twin mates into one set
-- The twin fraction is estimated from absolute intensities with a per-shell slope, intercept and residual variance (``estimate_twin_fraction``) rather than through an X-ray target, which would bias it toward 0.5 under model error. Data indexed in the twin law's other setting are flagged with a warning, and the fraction in use is kept, instead of being reported as a fraction of 0.5
-- ``ml_i_twin`` and the collection ``ml_twin`` channel fit ``sigma_A``, ``alpha`` and the model error per twin domain (``TwinMates``), average neither the measurement error nor reflections the twin law maps onto themselves, and so no longer understate the variance of twinned data
-- A twin law that relates no two reflections (the identity, or a symmetry of the crystal) or does not preserve the crystal's symmetry is refused; a refused ``Refinement.set_twin`` leaves the refinement unchanged; and ``Refinement.load_state`` restores the twin fraction and refuses a checkpoint refined with another twin law
-- ``torchref.difference-refine`` names the target whose weight it calibrates in the log, instead of calling every one "two-moment"
 
 
 Version 0.8.1
