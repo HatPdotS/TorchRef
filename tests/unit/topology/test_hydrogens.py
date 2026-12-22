@@ -494,7 +494,7 @@ def test_triton_riding_placement_matches_the_eager_kernel(built):
     from torchref.base.targets.triton.place_hydrogens import (
         place_riding_hydrogens_triton,
     )
-    from torchref.topology.riding import _place_h_jit
+    from torchref.topology.riding import _place_h_eager
 
     model, restraints, _ = built("1DAW")
     h_topo = copy.deepcopy(restraints.h_topo).to(torch.device("cuda"))
@@ -510,7 +510,7 @@ def test_triton_riding_placement_matches_the_eager_kernel(built):
     )
     weights = torch.randn(h_topo.n_hydrogens, 3, device="cuda")
     results = []
-    for kernel in (place_riding_hydrogens_triton, _place_h_jit):
+    for kernel in (place_riding_hydrogens_triton, _place_h_eager):
         heavy = xyz.clone().requires_grad_(True)
         placed = kernel(heavy, *inputs)
         (placed * weights).sum().backward()

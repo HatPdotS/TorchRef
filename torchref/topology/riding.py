@@ -565,8 +565,7 @@ def _kernel_neighbours(topo: HydrogenTopology) -> tuple:
     return index, weight
 
 
-@torch.jit.script
-def _place_h_jit(
+def _place_h_eager(
     xyz_heavy: torch.Tensor,
     h_parent_idx: torch.Tensor,
     nb_idx_clamped: torch.Tensor,
@@ -574,7 +573,7 @@ def _place_h_jit(
     coeffs: torch.Tensor,
     bond_length: torch.Tensor,
 ) -> torch.Tensor:
-    """JIT-compiled H placement kernel; returns (N_h, 3) H positions.
+    """Place the hydrogens with plain torch ops; returns (N_h, 3) H positions.
 
     ``nb_idx_clamped`` (N_h, 4) must already have -1 padding clamped to 0, with
     ``nb_valid`` (N_h, 4, 1) weighting each slot (:func:`_kernel_neighbours`): 0.0
@@ -628,8 +627,8 @@ def place_riding_hydrogens(
 ) -> torch.Tensor:
     """Generate riding hydrogen positions from heavy-atom coordinates.
 
-    Delegates to a JIT-compiled kernel that fuses element-wise ops,
-    substantially reducing the number of GPU kernel launches.
+    CUDA float32 takes the fused Triton kernel, everything else the eager one, which
+    is the double-differentiable route.
 
     Parameters
     ----------
@@ -661,8 +660,8 @@ def place_riding_hydrogens(
 
     # On CUDA fp32 use the fused Triton forward + analytic Triton
     # backward (the H-VDW backward is a significant fraction of the
-    # non-bonded fwd+bw cost). Falls back to the JIT-scripted eager
-    # helper otherwise.
+    # non-bonded fwd+bw cost). Falls back to the eager helper
+    # otherwise.
     #
     # Gated by the shared ``use_triton`` rather than a hand-rolled
     # ``is_cuda and dtype == float32``. The inline check ignored the shared gate entirely, so
@@ -686,7 +685,7 @@ def place_riding_hydrogens(
         except ImportError:
             pass
 
-    return _place_h_jit(
+    return _place_h_eager(
         xyz_heavy,
         topo.h_parent_idx,
         topo._nb_idx_clamped,
