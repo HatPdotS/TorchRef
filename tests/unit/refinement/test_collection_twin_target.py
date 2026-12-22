@@ -81,10 +81,13 @@ def _loss_and_grad(target, model):
 )
 def test_zero_fraction_reproduces_the_untwinned_rows(pair, plain_cls, twin_cls):
     dc, mc = pair
-    scaler = _scaler(dc, mc)
+    untwinned = _scaler(dc, mc)
     light = mc.base_models[1]
-    l0, g0 = _loss_and_grad(plain_cls(dc, mc, scaler=scaler), light)
+    l0, g0 = _loss_and_grad(plain_cls(dc, mc, scaler=untwinned), light)
+    # One fitted state for both: two scale fits agree only to a few 1e-6, which the
+    # gradients amplify beyond the tolerance below.
     scaler = _scaler(dc, mc, 0.0)
+    scaler.load_state_dict(untwinned.state_dict())
     twin = twin_cls(dc, mc, scaler=scaler)
     l1, g1 = _loss_and_grad(twin, light)
     # On MPS the untwinned row differs from its own repeat by about 1e-5 of the loss and
