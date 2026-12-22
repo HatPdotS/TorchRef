@@ -5,8 +5,6 @@ Changelog
 Unreleased
 ----------
 
-- New ``LossState.maintenance(prefix=None)`` runs the between-step hook of every registered target, or of those under a key prefix, for loops that drive ``LossState.aggregate`` themselves
-- New ``batched_geometry_nll`` (``torchref.refinement.targets.geometry``) computes the summed bond, angle, chiral, torsion, omega and plane NLL of a ``(B, n_atoms, 3)`` batch of conformers sharing one ``Restraints``, with one kernel call per term
 - ``Scaler`` accepts a ``MixedModel``: each member gets its own bulk solvent, and they are combined at the mixture's current fractions on every evaluation, so the solvent follows a fraction refinement and contributes to its gradient
 - New ``ModelFT.solvate(data)`` adds water oxygens picked from the model's sigma_A-weighted mFo-DFc map, in place, and ``ModelFT.pick_waters(data)`` returns the sites without adding them; both maps leave out the free reflections. The picker itself (``torchref.model.picking.pick_waters``, thresholds in ``WaterPickingRules``) takes the two maps
 - New ``Model.add_atoms`` and ``Model.remove_atoms`` change a model's atom set in place: the model and its context stay, values and refinable sets carry over, the hydrogen policy applies to added atoms, and restraints rebuild on next access; a refinement that holds the model carries on without a reset. Underneath, ``Topology.with_atoms`` / ``without_atoms`` and ``ModelContext.replace_atoms``
