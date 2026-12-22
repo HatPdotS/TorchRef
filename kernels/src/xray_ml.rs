@@ -155,21 +155,21 @@ fn drho_j_t<const CENTRIC: bool>(
 #[inline(always)]
 fn curv_j_t<const CENTRIC: bool>(t: f32, j: f32, inv_sig2: f32, fc: f32, inv_s: f32) -> f32 {
     let fc_s = fc * inv_s;
+    // `a2 * a2` overflows for `fc / Sigma > 4e9`, so each `a2` is divided first.
     let a2 = fc_s * fc_s;
-    let a4 = a2 * a2;
     if CENTRIC {
         let y = t * fc_s;
-        let shape = if y < 0.05_f32 {
-            (2.0_f32 / 3.0_f32) - (8.0_f32 / 15.0_f32) * y * y
+        let model = if y < 0.05_f32 {
+            a2 * a2 * ((2.0_f32 / 3.0_f32) - (8.0_f32 / 15.0_f32) * y * y)
         } else {
             let th = y.tanh();
-            (th - y * (1.0_f32 - th * th)) / (y * y * y)
+            (a2 / y) * (a2 / (y * y)) * (th - y * (1.0_f32 - th * th))
         };
-        inv_sig2 + 0.25_f32 * a4 * shape
+        inv_sig2 + 0.25_f32 * model
     } else {
         let q = (4.0_f32 * j * a2 + 2.25_f32).sqrt();
         let p = 0.5_f32 + q;
-        inv_sig2 + 4.0_f32 * a4 / (q * p * p)
+        inv_sig2 + 4.0_f32 * (a2 / q) * (a2 / (p * p))
     }
 }
 

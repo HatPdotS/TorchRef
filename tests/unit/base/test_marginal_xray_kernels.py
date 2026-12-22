@@ -221,6 +221,18 @@ def test_kernel_matches_the_reference_on_deposited_data(
     assert all(e < b for e, b in zip(errors, BOUNDS)), (errors, BOUNDS)
 
 
+@pytest.mark.parametrize("centric", [False, True], ids=["acentric", "centric"])
+@pytest.mark.parametrize("name", KERNELS)
+def test_ml_i_survives_a_vanishing_model_error(name, centric):
+    """``Fc / Sigma = 5e10``, whose fourth power float32 cannot hold. The integrand is
+    then a few ulps of ``t`` wide, which sets the bound."""
+    x = [torch.tensor([v], dtype=torch.float64) for v in (25.0, 1.0, 5.0, 1e-10)]
+    got = _fused(_kernel(name), 2, centric, x)
+    assert all(torch.isfinite(t).all() for t in got)
+    want = _reference(2, centric, x)[0]
+    torch.testing.assert_close(got[0], want, rtol=0, atol=0.02)
+
+
 @pytest.mark.parametrize("bad", range(4), ids=["obs", "sigma", "Fc", "Sigma"])
 @pytest.mark.parametrize("obs_power,centric", LIKELIHOODS)
 @pytest.mark.parametrize("name", KERNELS)

@@ -176,22 +176,22 @@ def _drho_j_t(t, J, obs, inv_sig2, Fc, inv_S, CENTRIC: tl.constexpr):
 @triton.jit
 def _curv_j_t(t, J, inv_sig2, Fc, inv_S, CENTRIC: tl.constexpr):
     fc_s = Fc * inv_S
+    # a2 * a2 overflows for Fc / Sigma > 4e9, so each a2 is divided first.
     a2 = fc_s * fc_s
-    a4 = a2 * a2
     if CENTRIC:
         y = t * fc_s
         yc = tl.maximum(y, 0.05)
         th = _tanh_pos(yc)
-        shape = tl.where(
+        model = tl.where(
             y < 0.05,
-            (2.0 / 3.0) - (8.0 / 15.0) * y * y,
-            (th - yc * (1.0 - th * th)) / (yc * yc * yc),
+            a2 * a2 * ((2.0 / 3.0) - (8.0 / 15.0) * y * y),
+            (a2 / yc) * (a2 / (yc * yc)) * (th - yc * (1.0 - th * th)),
         )
-        curv = inv_sig2 + 0.25 * a4 * shape
+        curv = inv_sig2 + 0.25 * model
     else:
         q = tl.sqrt(4.0 * J * a2 + 2.25)
         p = 0.5 + q
-        curv = inv_sig2 + 4.0 * a4 / (q * p * p)
+        curv = inv_sig2 + 4.0 * (a2 / q) * (a2 / (p * p))
     return curv
 
 

@@ -112,22 +112,22 @@ inline float drho_j_t(float t, float J, float obs, float inv_sig2, float Fc, flo
 template<bool CENTRIC>
 inline float curv_j_t(float t, float J, float inv_sig2, float Fc, float inv_S) {
     float fc_s = Fc * inv_S;
+    // a2 * a2 overflows for Fc / Sigma > 4e9, so each a2 is divided first.
     float a2 = fc_s * fc_s;
-    float a4 = a2 * a2;
     if (CENTRIC) {
         float y = t * fc_s;
-        float shape;
+        float model;
         if (y < 0.05f) {
-            shape = (2.0f / 3.0f) - (8.0f / 15.0f) * y * y;
+            model = a2 * a2 * ((2.0f / 3.0f) - (8.0f / 15.0f) * y * y);
         } else {
             float th = tanh(y);
-            shape = (th - y * (1.0f - th * th)) / (y * y * y);
+            model = (a2 / y) * (a2 / (y * y)) * (th - y * (1.0f - th * th));
         }
-        return inv_sig2 + 0.25f * a4 * shape;
+        return inv_sig2 + 0.25f * model;
     } else {
         float q = sqrt(4.0f * J * a2 + 2.25f);
         float p = 0.5f + q;
-        return inv_sig2 + 4.0f * a4 / (q * p * p);
+        return inv_sig2 + 4.0f * (a2 / q) * (a2 / (p * p));
     }
 }
 
