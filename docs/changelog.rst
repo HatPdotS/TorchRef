@@ -5,18 +5,45 @@ Changelog
 Unreleased
 ----------
 
-- ``Scaler`` accepts a ``MixedModel``: each member gets its own bulk solvent, and they are combined at the mixture's current fractions on every evaluation, so the solvent follows a fraction refinement and contributes to its gradient
-- New ``ModelFT.solvate(data)`` adds water oxygens picked from the model's sigma_A-weighted mFo-DFc map, in place, and ``ModelFT.pick_waters(data)`` returns the sites without adding them; both maps leave out the free reflections. The picker itself (``torchref.model.picking.pick_waters``, thresholds in ``WaterPickingRules``) takes the two maps
-- New ``Model.add_atoms`` and ``Model.remove_atoms`` change a model's atom set in place: the model and its context stay, values and refinable sets carry over, the hydrogen policy applies to added atoms, and restraints rebuild on next access; a refinement that holds the model carries on without a reset. Underneath, ``Topology.with_atoms`` / ``without_atoms`` and ``ModelContext.replace_atoms``
-- State built over a model's atoms is keyed on the atom set (``torchref.utils.IdentityKey`` over ``ctx.topology``) rather than cleared by hand: the model's per-atom buffers, the ADP locality and SIMU pair lists, the coordinate-similarity atom map, the bulk-solvent mask and an ``AmberTarget``'s OpenMM system rebuild by themselves after an atom-set change.
-- ``Map`` computes sigma_A-weighted ``"2mFo-DFc"`` and ``"mFo-DFc"`` maps (``sigma_a``; estimated by the new ``sigma_a_from_data``, which the ``ml``-family X-ray targets read too, and available from their new ``sigma_a_estimate()``), can leave out the free reflections (``exclude_free``) and can give those the model's own term instead (``fill_free``); ``weighted_map_coefficients`` and ``figure_of_merit`` form the coefficients
-- New ``torchref.topology.contacts`` (``image_pairs``, ``nearest_images``: distances between two sets of sites across symmetry and lattice translations) and ``torchref.base.fourier.peaks`` (``local_maxima``, ``interpolate_trilinear`` on a periodic map)
-- Batched molecular-replacement maps on CUDA (Triton): ``rotation_function_maps`` returns ``(B, n_beta, N, N)`` rotation-function maps and ``translation_function_maps`` ``(R, nx, ny, nz)`` translation-function maps per system, for many (model, data) systems in one call
-- Fixed ``Model.rotate`` and the molecular-replacement pipeline's oriented search model leaving anisotropic ADPs unrotated: ``U`` now turns with the coordinates, ``U' = R U R^T``
-- Fixed float32 accuracy loss in the fast rotation function's spherical Bessel table near the zeros of ``j_0``: it normalises on ``j_0`` or ``j_1``, whichever is larger
-- Fixed ``fast_translation_function`` failing when the candidate's ``h_R`` is not on the default device
-- Faster VDW pair-list builds for models with many alternates or with atoms spread over the cell: the search skips symmetry images out of reach of the model and pairs between different altlocs
-- ``torchref.model`` and the voxel-list density splat no longer need ``torch.jit.script``, which torch 2.16 removed
+Breaking changes
+~~~~~~~~~~~~~~~~
+- ``TORCHREF_COMPILE_TARGETS`` and ``torchref.config.compile_targets`` removed; ``ml_full`` runs on fused kernels
+- ``ml_full`` raises under ``create_graph=True``; use ``torchref.utils.use_portable()`` for second derivatives
+
+New features
+~~~~~~~~~~~~
+- Refinement against two-domain twins (``--twin-law``, ``--twin-fraction``, ``--refine-twin-fraction``)
+- R-free sets that keep twin mates together (``--keep-free-set`` to opt out; ``torchref.uniform-rfree --twin-law``)
+- Intensity maximum-likelihood targets ``--xray-mode ml_i`` and, for twins, ``ml_i_twin``
+- Difference refinement on intensities (``--difference-target difference_i``)
+- Water picking (``ModelFT.solvate``, ``ModelFT.pick_waters``)
+- ``Model.add_atoms`` and ``Model.remove_atoms`` change a model in place
+- Sigma_A-weighted ``2mFo-DFc`` and ``mFo-DFc`` maps in ``Map``
+- ``Scaler`` accepts a ``MixedModel``, with a bulk solvent per member
+- Origin shifts, polar axes and pose comparison up to symmetry (``Symmetry.allowed_origin_shifts``, ``pose_distance``)
+- Batched molecular-replacement maps on CUDA (``rotation_function_maps``, ``translation_function_maps``)
+- Geometry loss for a batch of conformers (``batched_geometry_nll``)
+- ``LossState.maintenance`` runs the between-step hooks for custom refinement loops
+- Symmetry contacts (``torchref.topology.contacts``) and map peaks (``torchref.base.fourier.peaks``)
+
+Performance
+~~~~~~~~~~~
+- Fused ``ml_full`` and ``ml_i`` kernels on CUDA, MPS and CPU
+- Faster VDW pair search for models with many altlocs or atoms spread over the cell
+
+Fixes that change results
+~~~~~~~~~~~~~~~~~~~~~~~~~
+- ``Model.rotate`` and oriented molecular-replacement search models rotate anisotropic ADPs
+- Fast rotation function no longer loses float32 accuracy near zeros of the Bessel function ``j_0``
+
+Other fixes
+~~~~~~~~~~~
+- ``fast_translation_function`` accepts a candidate that is not on the default device
+
+Dependencies
+~~~~~~~~~~~~
+- Requires ``torchref-kernels`` 0.3.0; in a source checkout, rebuild with ``pip install ./kernels``
+- No longer needs ``torch.jit.script``, which torch 2.16 removed
 
 
 Version 0.8.1
