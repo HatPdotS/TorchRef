@@ -19,6 +19,8 @@ Unreleased
 - Faster VDW pair-list builds for models with many alternates or with atoms spread over the cell: the search skips symmetry images out of reach of the model and pairs between different altlocs
 - ``torchref.model`` and the voxel-list density splat no longer need ``torch.jit.script``, which torch 2.16 removed
 - Symmetry origin shifts, polar axes and crystallographic pose equivalence: ``Symmetry.centring_vectors``, ``polar_axes``, ``allowed_origin_shifts`` and ``cartesian_rotations`` derive translational Euclidean normalizers for every space-group setting; ``equivalent_poses``, ``pose_distance`` and ``poses_equivalent`` compare placements up to symmetry, lattice and origin shifts; ``torchref.base.alignment`` adds ``so3_exp``, ``rotation_angle``/``rotation_angle_deg``, ``kabsch`` and rigid-motion gradient projection
+- New ``LossState.maintenance(prefix=None)`` runs the between-step hook of every registered target, or of those under a key prefix, for loops that drive ``LossState.aggregate`` themselves
+- New ``batched_geometry_nll`` (``torchref.refinement.targets.geometry``) computes the summed bond, angle, chiral, torsion, omega and plane NLL of a ``(B, n_atoms, 3)`` batch of conformers sharing one ``Restraints``, with one kernel call per term
 
 
 Version 0.8.1
