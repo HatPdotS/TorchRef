@@ -4,8 +4,9 @@ Adds atoms to a density map under the ITC92 5-Gaussian parameterization. On CUDA
 ``triton`` row of :data:`torchref.base.targets._dispatch.TARGET_BACKENDS` decides (CUDA
 float32, off under ``force_portable``): the fused Triton kernel where it matches, the
 eager, double-differentiable ``_add_to_map_gpu_simple`` otherwise. Every other device
-runs a TorchScript einsum kernel with a metric tensor, scripted on first use or by
-:func:`warmup` and cached under :func:`get_cache_dir`.
+runs an einsum kernel with a metric tensor, scripted by TorchScript on first use or by
+:func:`warmup` and cached under :func:`get_cache_dir`. torch 2.16 has no TorchScript;
+there the same kernel runs eagerly, with the same result, and nothing is cached.
 """
 
 import glob
@@ -160,10 +161,14 @@ def _jit_cpu_cache_path() -> str:
 
 
 def _get_jit_cpu_kernel():
-    """Get or create the JIT-scripted CPU kernel."""
+    """Get or create the CPU kernel: scripted, or eager if torch has no TorchScript."""
     global _jit_cpu_kernel
 
     if _jit_cpu_kernel is not None:
+        return _jit_cpu_kernel
+
+    if not hasattr(torch.jit, "script"):
+        _jit_cpu_kernel = _CpuDensityKernel()
         return _jit_cpu_kernel
 
     cache_path = _jit_cpu_cache_path()
@@ -256,7 +261,8 @@ def vectorized_add_to_map(
 
     On CUDA the ``triton`` row of ``TARGET_BACKENDS`` picks the fused Triton kernel
     (float32, Triton importable, ``force_portable`` off), else the eager
-    ``_add_to_map_gpu_simple``; other devices run the TorchScript kernel.
+    ``_add_to_map_gpu_simple``; other devices run the CPU kernel, scripted where torch
+    has TorchScript.
 
     Parameters
     ----------
