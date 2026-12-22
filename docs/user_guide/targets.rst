@@ -65,9 +65,13 @@ declares which measured column it compares against (``spec.observable``).
   by quadrature for both parities. It is the one intensity row with a model-error
   term, so the one that controls overfitting. It costs more than ``ml_full``, and
   runs on the same fused kernels.
+- ``ml_i_twin`` — ``ml_i`` for a two-domain twin (:doc:`twinning`). The twinned true
+  intensity :math:`(1-a)J_1 + aJ_2`, each domain Rice about its own
+  :math:`\alpha|F_{calc}|`, is replaced by the single Rice with its mean and variance,
+  and ``ml_i`` is evaluated on that, at ``ml_i``'s cost. Needs a twin law.
 
 The fused kernels return first derivatives only: a ``create_graph=True`` backward
-through ``ml_full`` or ``ml_i`` raises. Evaluate the loss under
+through ``ml_full``, ``ml_i`` or ``ml_i_twin`` raises. Evaluate the loss under
 ``torchref.utils.use_portable()`` for a Hessian.
 
 Use an intensity row when the signal lives in the *quadratic* part of the data —

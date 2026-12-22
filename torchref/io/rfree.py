@@ -657,6 +657,28 @@ def partition_seed(keys: np.ndarray, free: np.ndarray) -> int:
     return int.from_bytes(digest[:8], "little") & (2**63 - 1)
 
 
+def twin_mate_keys(
+    hkl: np.ndarray, twin_law: str, spacegroup: gemmi.SpaceGroup
+) -> np.ndarray:
+    """:func:`hkl_keys` of each reflection's twin mate ``T h``, mapped to the ASU.
+
+    Parameters
+    ----------
+    hkl : np.ndarray
+        ``(N, 3)`` integer ASU indices.
+    twin_law : str
+        Reciprocal-space law, see
+        :func:`~torchref.base.reciprocal.twinning.parse_twin_law`.
+    spacegroup : gemmi.SpaceGroup
+        Space group defining the ASU.
+    """
+    from torchref.base.reciprocal.twinning import parse_twin_law
+
+    T = parse_twin_law(twin_law).numpy().astype(np.int64)
+    mates = rs.utils.hkl_to_asu(np.asarray(hkl, dtype=np.int64) @ T.T, spacegroup)[0]
+    return hkl_keys(mates.astype(np.int64))
+
+
 def complete_flag_table(
     cell: gemmi.UnitCell,
     spacegroup: gemmi.SpaceGroup,
@@ -664,6 +686,7 @@ def complete_flag_table(
     n_flags: int,
     seed: int = 0,
     shell_size: int = 1000,
+    twin_law: Optional[str] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Deal stratified CCP4 flags on the complete reciprocal ASU out to ``dmin``.
 
@@ -696,6 +719,9 @@ def complete_flag_table(
         Base seed of the per-shell shuffles.
     shell_size : int
         Reflections per shell, rounded down to a multiple of ``n_flags``.
+    twin_law : str, optional
+        Give both members of every twin pair the flag of the one with the smaller key,
+        so no free reflection's twin mate is a working one. Free fraction unchanged.
 
     Returns
     -------
@@ -724,7 +750,12 @@ def complete_flag_table(
         flags[shell * shell_size + rng.permutation(shell_size)] = deal
     keys = hkl_keys(hkl)
     idx = np.argsort(keys)
-    return keys[idx], flags[idx]
+    keys, flags = keys[idx], flags[idx]
+    if twin_law is not None:
+        rep = np.minimum(keys, twin_mate_keys(hkl[idx], twin_law, spacegroup))
+        rep_flags, found = _lookup(keys, flags, rep)
+        flags = np.where(found, rep_flags, flags).astype(np.int32)
+    return keys, flags
 
 
 def reference_flags(
@@ -814,6 +845,7 @@ def uniform_rfree(
     reference_column: Optional[str] = None,
     max_free: Optional[int] = None,
     keep_excluded: bool = True,
+    twin_law: Optional[str] = None,
 ) -> Tuple[Dict[str, np.ndarray], dict]:
     """Compute one shared CCP4 ``FreeR_flag`` column for several datasets.
 
@@ -854,6 +886,11 @@ def uniform_rfree(
     keep_excluded : bool
         Rows a dataset itself marks as excluded (negative flag, CIF ``x``)
         stay ``-1`` in that dataset's output.
+    twin_law : str, optional
+        Keep the members of every twin pair in one set. A new set gives each pair
+        one flag (see :func:`complete_flag_table`); an inherited set is closed, a
+        reflection becoming free when its mate is, which enlarges the free set and
+        counts reflections the reference's working set held (``n_closed``).
 
     Returns
     -------
@@ -927,7 +964,7 @@ def uniform_rfree(
         rkeys, rflags, rinfo = reference_flags(
             reference, n_flags, column=reference_column, seed=seed
         )
-    ukeys, flags = complete_flag_table(cell, sg, dmin, n_flags, seed, shell_size)
+    ukeys, flags = complete_flag_table(cell, sg, dmin, n_flags, seed, shell_size, twin_law)
 
     # observed indices outside the complete set (e.g. systematic absences)
     okeys = hkl_keys(observed)
@@ -969,6 +1006,12 @@ def uniform_rfree(
             n_generated_beyond_reference=0,
             n_gaps_in_reference=0,
         )
+
+    if twin_law is not None:
+        mate_flags, found = _lookup(ukeys, flags, twin_mate_keys(_unkey(ukeys), twin_law, sg))
+        closed = found & (mate_flags == 0) & (flags != 0)
+        flags = np.where(closed, 0, flags).astype(np.int32)
+        info.update(twin_law=twin_law, n_closed=int(closed.sum()))
 
     per_file, n_excluded = {}, {}
     for name, hkl in row_hkl.items():

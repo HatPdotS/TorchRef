@@ -5,7 +5,7 @@
 ``torchref.refine`` takes its ``--xray-mode`` choices from it. Frozen dataclass rows
 plus a table that checks its own invariants at import, following
 :mod:`torchref.utils.backends`. Each row's ``observable`` names the column it fits,
-``F_obs`` or (``nll_i``, ``ml_i``) ``I_obs``; see
+``F_obs`` or (``nll_i``, ``ml_i``, ``ml_i_twin``) ``I_obs``; see
 :mod:`torchref.refinement.targets.xray.observable`.
 
 The amplitude likelihoods, as (distribution) x (mean) x (variance):
@@ -20,6 +20,8 @@ mode            distribution              mean          variance
 ``ml_full``     Rice (x) Gaussian, marg.  ``a*|F_c|``   ``eps*beta_model`` + sigma_obs
 ==============  ========================  ============  ================================
 
+``ml_i_twin`` is ``ml_i`` for a two-domain twin, its twinned true intensity
+moment-matched to one Rice; it needs the twin scaler of :mod:`torchref.scaling.twin`.
 ``ml_i`` is ``ml_full`` with the observation error a Gaussian on ``I_obs`` instead of
 on ``|F_obs|``, and ``nll_i`` is ``nll`` on ``I_obs`` against ``|F_c|**2``.
 
@@ -43,7 +45,7 @@ from .base import XrayTarget
 from .least_squares import LeastSquaresXrayTarget, UnitWeightK1XrayTarget
 from .ml import MLXrayTarget
 from .ml_full import MLFullXrayTarget
-from .ml_intensity import MLIntensityXrayTarget
+from .ml_intensity import MLIntensityTwinXrayTarget, MLIntensityXrayTarget
 from .ml_noalpha import MLNoAlphaXrayTarget
 from .nll import NLLXrayTarget
 from .nll_beta import NLLBetaXrayTarget
@@ -180,6 +182,13 @@ XRAY_TARGETS = XrayTargetTable(
             doc="Intensity ML (MLI): as 'ml_full' with the observation error a Gaussian "
             "on the measured INTENSITY, so negative intensities are fitted as measured "
             "and French-Wilson is skipped. Costs more than 'ml_full'.",
+        ),
+        XrayTargetSpec(
+            name="ml_i_twin",
+            target_cls=MLIntensityTwinXrayTarget,
+            observable="intensity",
+            doc="'ml_i' for a two-domain twin: the two domains' Rice-distributed true "
+            "intensities, mixed and moment-matched to one Rice. Needs --twin-law.",
         ),
         XrayTargetSpec(
             name="nll_beta",

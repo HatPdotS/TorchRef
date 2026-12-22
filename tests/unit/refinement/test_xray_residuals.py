@@ -18,6 +18,7 @@ import torch
 from torchref.base.targets.xray_likelihoods import _masked_sum
 from torchref.refinement.targets.xray._specs import XRAY_TARGETS
 from torchref.refinement.targets.xray.factory import create_xray_target
+from torchref.scaling import TwinScaler
 
 #: Every selectable row.
 ALL_MODES = list(XRAY_TARGETS.names)
@@ -36,6 +37,10 @@ def refinement(pdb_dir, mtz_dir):
     ref = LBFGSRefinement(
         data_file=str(mtz), pdb=str(pdb), target_mode="ml"
     )
+    # A twin scaler at a = 0 is the plain scaler bit for bit, and lets the ml_i_twin
+    # row, which refuses an untwinned scaler, through the same checks as every other.
+    # Installed directly: set_twin would refuse the 'ml' mode.
+    ref.scaler = TwinScaler(ref.model, ref.reflection_data, twin_law="h,k,-l")
     ref.get_scales()
     return ref
 

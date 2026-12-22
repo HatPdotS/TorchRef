@@ -646,6 +646,71 @@ def add_weights_arg(
 # Device setup
 # ---------------------------------------------------------------------------
 
+def add_twin_args(parser: argparse.ArgumentParser) -> None:
+    """Add the two-domain twinning options shared by the refinement CLIs."""
+    twin = parser.add_argument_group("Crystallographic twinning")
+    twin.add_argument(
+        "--twin-law",
+        default=None,
+        help="Reciprocal-space law of a two-domain twin, e.g. '-h,-k,l'. The scaler then "
+        "predicts (1-a) I(h) + a I(Th) for every loss, R-factor and the scale fit, and "
+        "reflections whose mate is unmeasured are masked. The x-ray mode must support "
+        "twinning; without --xray-mode it becomes the twinned ML row.",
+    )
+    twin.add_argument(
+        "--twin-fraction",
+        type=float,
+        default=0.0,
+        help="Twin fraction a in [0, 0.5]; the start value with --refine-twin-fraction. "
+        "Default 0.",
+    )
+    twin.add_argument(
+        "--refine-twin-fraction",
+        action="store_true",
+        help="Estimate the twin fraction after the first scale fit and at every scale "
+        "refresh, from absolute intensities with a free scale and offset per shell -- "
+        "not by gradient, which model error biases toward 0.5.",
+    )
+    twin.add_argument(
+        "--keep-free-set",
+        action="store_true",
+        help="Keep the input free set where it splits twin mates. By default a work "
+        "reflection whose mate is free moves to the free set; otherwise R-free is "
+        "optimistic under twinning.",
+    )
+
+
+def twin_law_argv(argv: Optional[List[str]] = None) -> List[str]:
+    """``argv`` (default ``sys.argv[1:]``) with ``--twin-law LAW`` joined as
+    ``--twin-law=LAW``.
+
+    argparse takes a value starting with ``-`` (``-h,-k,l``) for an option and stops with
+    "expected one argument"; about half of the common twin laws start with one.
+    """
+    argv = list(sys.argv[1:] if argv is None else argv)
+    out = []
+    while argv:
+        tok = argv.pop(0)
+        out.append(f"--twin-law={argv.pop(0)}" if tok == "--twin-law" and argv else tok)
+    return out
+
+
+def twin_args_error(args: argparse.Namespace, supports_twinning: bool) -> Optional[str]:
+    """The message for inconsistent twinning options, or None if they are usable."""
+    if args.twin_law is None:
+        if args.twin_fraction or args.refine_twin_fraction or args.keep_free_set:
+            return "--twin-fraction/--refine-twin-fraction/--keep-free-set need --twin-law."
+        return None
+    if not 0.0 <= args.twin_fraction <= 0.5:
+        return f"--twin-fraction must lie in [0, 0.5] (got {args.twin_fraction})."
+    if not supports_twinning:
+        return (
+            "the selected x-ray target cannot be twinned: its likelihood describes one "
+            "untwinned structure factor."
+        )
+    return None
+
+
 def parse_device_str(device_str: str) -> "torch.device":
     """Parse the ``--device`` CLI argument into a :class:`torch.device`.
 

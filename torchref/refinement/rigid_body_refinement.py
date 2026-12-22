@@ -5,7 +5,9 @@ model's ``xyz`` for a :class:`~torchref.model.rigid_xyz.RigidXYZTensor` via
 :meth:`~torchref.model.model.Model.use_rigid_xyz`, and runs one LBFGS step per cutoff
 coarse to fine. Above 6 Å the xray target is Phenix-style ``ls_wunit_k1`` (unit weights,
 one global K refit every gradient call) over a Scaler cut to one isotropic coefficient,
-anisotropy and bulk solvent; at 6 Å and below it is ``ml`` with a full Scaler.
+anisotropy and bulk solvent; at 6 Å and below it is ``ml`` with a full Scaler. A twinned
+refinement keeps its twin law and fraction at every cutoff and uses its own x-ray mode
+in place of ``ml``, which cannot describe a twin.
 """
 
 import copy
@@ -17,6 +19,7 @@ import torch
 from torchref._logging import enabled, get_logger
 from torchref.refinement.loss_state import LossState
 from torchref.scaling.scaler import Scaler
+from torchref.scaling.twin import TwinScaler
 
 log = get_logger(__name__)
 
@@ -92,7 +95,7 @@ class RigidBodyRefinementStep:
 
     @classmethod
     def _xray_mode_for_cutoff(cls, d_min: float) -> str:
-        """Phenix-style target auto-switch."""
+        """Phenix-style target auto-switch, for untwinned data."""
         return "ls_wunit_k1" if d_min > cls.TARGET_SWITCH_RES else "ml"
 
     # -----------------------------------------------------------------------
@@ -155,6 +158,9 @@ class RigidBodyRefinementStep:
             else:
                 original_data.masks.pop("resolution", None)
 
+        # Read before the loop: each cutoff's targets overwrite the sandbox's xray_mode.
+        twinned_mode = None if ref.twin_law is None else ref.xray_mode
+
         # Swap the model's xyz container in place for a RigidXYZTensor.
         ref.model.use_rigid_xyz()
 
@@ -162,6 +168,8 @@ class RigidBodyRefinementStep:
         try:
             for d_min in cutoffs:
                 xray_mode = self._xray_mode_for_cutoff(d_min)
+                if twinned_mode is not None and xray_mode == "ml":
+                    xray_mode = twinned_mode
                 self._rebind_for_data(
                     original_data.filter_by_resolution(d_min=float(d_min)),
                     xray_mode=xray_mode,
@@ -186,13 +194,18 @@ class RigidBodyRefinementStep:
         bulk-solvent term is added to F_calc and the LS target's closed-form ``c[bins]``
         owns
         the overall scaling. Other modes get a fresh full Scaler with ``ref.nbins`` bins.
+        A twinned refinement's law and fraction carry over to the new scaler.
         """
         ref = self.refinement
         if model is None:
             model = ref.model
         ref.reflection_data = data
 
-        ref.scaler = Scaler(
+        scaler_cls, twin = Scaler, {}
+        if ref.twin_law is not None:
+            scaler_cls = TwinScaler
+            twin = dict(twin_law=ref.twin_law, twin_fraction=ref.twin_fraction)
+        ref.scaler = scaler_cls(
             model, data,
             nbins=1 if xray_mode == "ls_wunit_k1" else getattr(ref, "nbins", 20),
             # T_0 == 1, so a single coefficient IS one global K. ``ls_wunit_k1`` owns its
@@ -201,6 +214,7 @@ class RigidBodyRefinementStep:
             n_iso_coeff=1 if xray_mode == "ls_wunit_k1" else getattr(
                 ref, "n_iso_coeff", 6),
             device=ref.device,
+            **twin,
         )
         # Only the x-ray half of _init_targets: the step optimizes against x-ray data
         # alone, and TotalGeometryTarget / TotalADPTarget would be constructed here

@@ -40,6 +40,7 @@ from torchref.cli._common import (
     configure_logging,
     configure_unbuffered_output,
     parse_device_str,
+    twin_law_argv,
 )
 
 configure_unbuffered_output()
@@ -140,6 +141,15 @@ Examples:
         ),
     )
     flg.add_argument(
+        "--twin-law",
+        default=None,
+        help=(
+            "Keep the members of every twin pair under this reciprocal-space law (e.g. "
+            "'-h,-k,l') in one set: a new set gives each pair one flag; an inherited "
+            "set is closed (a reflection is free if its mate is)"
+        ),
+    )
+    flg.add_argument(
         "--seed",
         type=int,
         default=None,
@@ -227,7 +237,7 @@ Examples:
     gen = parser.add_argument_group("General")
     add_verbose_arg(gen)
     add_log_file_arg(gen)
-    return parser.parse_args(argv)
+    return parser.parse_args(twin_law_argv(argv))
 
 
 def _unique_names(paths):
@@ -569,6 +579,7 @@ def main(argv=None):
             reference=reference,
             reference_column=args.reference_column,
             max_free=args.max_free,
+            twin_law=args.twin_law,
         )
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
