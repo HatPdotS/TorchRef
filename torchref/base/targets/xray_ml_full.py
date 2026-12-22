@@ -19,13 +19,11 @@ empirical; the comment on them states the accuracy they were chosen for.
 """
 
 import math
-import warnings
 
 import numpy as np
 import torch
 
-from torchref.config import get_compile_targets
-from torchref.utils.backends import TorchRefDegradationWarning
+from ._marginal import marginal_nll
 
 LOG_2PI = math.log(2.0 * math.pi)
 
@@ -160,71 +158,37 @@ def acentric_nll(F_obs, sigma, Fc, Sigma, n_quad=None, n_sigma=None, li0=None):
     ``li0`` is the ``log I0`` implementation; ``None`` takes :func:`log_i0_exact` for
     float64 inputs and the fast :func:`log_i0` otherwise.
 
-    Routes through a ``torch.compile(dynamic=True)`` build when
-    ``torchref.config.compile_targets`` is on (off by default;
-    ``TORCHREF_COMPILE_TARGETS``) and the standard configuration is in use -- eager
-    costs ~20 array passes per node, so fusing is worth an order of magnitude. See
-    :class:`torchref.config.CompileTargetsConfig`. A compiled kernel that fails falls
-    back to eager for the rest of the process with one
-    :class:`~torchref.utils.backends.TorchRefDegradationWarning`.
+    With ``li0=None`` a float32 call runs the fused kernel of its device where there is
+    one (:data:`torchref.base.targets._marginal.MARGINAL_BACKENDS`). Those return first
+    derivatives only: ``create_graph=True`` raises, and
+    :func:`torchref.utils.use_portable` selects this eager form instead.
     """
     n_quad = N_QUAD if n_quad is None else n_quad
     n_sigma = N_SIGMA if n_sigma is None else n_sigma
+    if li0 is not None:
+        return _acentric_nll_portable(F_obs, sigma, Fc, Sigma, n_quad, n_sigma, li0)
+    return marginal_nll(
+        F_obs,
+        sigma,
+        Fc,
+        Sigma,
+        obs_power=1,
+        centric=False,
+        n_quad=n_quad,
+        n_sigma=n_sigma,
+    )
+
+
+def _acentric_nll_portable(F_obs, sigma, Fc, Sigma, n_quad, n_sigma, li0=None):
+    """The quadrature in torch ops, on any device and dtype.
+
+    Keep everything independent of ``t`` hoisted out of the node loop: at
+    ``n_quad = 32`` one stray ``log`` or divide inside is 32 extra passes over the
+    whole reflection array.
+    """
     if li0 is None:
         # dtype-ok: selects the reference log-Bessel for float64, not an allocation
         li0 = log_i0_exact if F_obs.dtype is torch.float64 else log_i0
-
-    if (
-        li0 is log_i0
-        # dtype-ok: validation guard (compile eligibility), not an allocation
-        and F_obs.dtype is not torch.float64
-        and F_obs.numel() > 1  # 0/1-specialisation would force a 2nd compile
-        and get_compile_targets()
-    ):
-        key = (n_quad, float(n_sigma))
-        try:
-            fn = _compiled_acentric(key)
-            if fn is not None:
-                return fn(F_obs, sigma, Fc, Sigma)
-        except Exception as exc:  # noqa: BLE001 - the fallback is the point
-            # torch.compile builds lazily, so codegen fails here on the first call.
-            _COMPILED[key] = None
-            warnings.warn(
-                "acentric_nll: the compiled kernel failed and fell back to eager "
-                f"({type(exc).__name__}: {exc}). Results are correct but slower.",
-                TorchRefDegradationWarning,
-                stacklevel=2,
-            )
-
-    return _acentric_nll_eager(F_obs, sigma, Fc, Sigma, n_quad, n_sigma, li0)
-
-
-_COMPILED: dict = {}
-
-
-def _compiled_acentric(key: tuple):
-    """Lazily-built compiled kernel for ``key = (n_quad, n_sigma)``; ``None`` once
-    it has failed.
-
-    Both are closed over rather than passed, so the unrolled node loop is a
-    compile-time constant; only the leading dimension varies, and ``dynamic=True``
-    then gives one compilation for every dataset size.
-    """
-    if key not in _COMPILED:
-        n_quad, n_sigma = key
-
-        def worker(F_obs, sigma, Fc, Sigma):
-            return _acentric_nll_eager(F_obs, sigma, Fc, Sigma, n_quad, n_sigma, log_i0)
-
-        _COMPILED[key] = torch.compile(worker, dynamic=True)
-    return _COMPILED[key]
-
-
-def _acentric_nll_eager(F_obs, sigma, Fc, Sigma, n_quad, n_sigma, li0):
-    """Eager reference. Keep everything independent of ``t`` hoisted out of the
-    node loop: at ``n_quad = 32`` one stray ``log`` or divide inside is 32 extra
-    passes over the whole reflection array (~2x measured).
-    """
     inv_S = 1.0 / Sigma
     inv_2s2 = 1.0 / (2.0 * sigma * sigma)
     two_Fc_invS = 2.0 * Fc * inv_S
@@ -295,8 +259,24 @@ def centric_nll(F_obs, sigma, Fc, Sigma):
 
     ``torch.special.log_ndtr`` is required, not ``log(ndtr(.))``: the ``s = -1``
     branch drives the argument deep negative and the naive form underflows to
-    ``-inf``.
+    ``-inf``. MPS has no ``log_ndtr`` and would run it on the CPU, so float32 calls there
+    go through the Metal quadrature kernel, which is first-order only
+    (:data:`torchref.base.targets._marginal.CENTRIC_AMPLITUDE_BACKENDS`).
     """
+    return marginal_nll(
+        F_obs,
+        sigma,
+        Fc,
+        Sigma,
+        obs_power=1,
+        centric=True,
+        n_quad=N_QUAD,
+        n_sigma=N_SIGMA,
+    )
+
+
+def _centric_nll_closed_form(F_obs, sigma, Fc, Sigma):
+    """:func:`centric_nll`'s formula in torch ops, on any device and dtype."""
     var = Sigma + sigma**2
     sw2 = 1.0 / (1.0 / Sigma + 1.0 / sigma**2)
     sw = torch.sqrt(sw2)
@@ -372,7 +352,7 @@ def ml_full_nll_per_refl(
 
     out = torch.zeros_like(F_obs)
     if ia.numel():
-        out = out.index_copy(
+        out = out.scatter(
             0,
             ia,
             acentric_nll(
@@ -386,7 +366,7 @@ def ml_full_nll_per_refl(
             ),
         )
     if ic.numel():
-        out = out.index_copy(
+        out = out.scatter(
             0,
             ic,
             centric_nll(

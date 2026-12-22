@@ -10,6 +10,25 @@ if TYPE_CHECKING:
     from torchref.model.model import Model
 
 
+def _restraint_group(
+    restraints, edge_type: str, origin: Optional[str] = None
+) -> Optional[Dict[str, torch.Tensor]]:
+    """Return ``restraints[edge_type][origin]``, or ``restraints[edge_type]`` when
+    ``origin`` is None (chirals); None when the group is absent or has no indices.
+
+    A model without a restraint kind lacks the group rather than holding an empty
+    one (glycines have no torsion ``all`` group, waters no bonds), and its chiral
+    group is ``{}``, so the targets read every group through this.
+    """
+    group = restraints.restraints.get(edge_type, {})
+    if origin is not None:
+        group = group.get(origin, {})
+    indices = group.get("indices")
+    if indices is None or len(indices) == 0:
+        return None
+    return group
+
+
 class GeometryTarget(ModelTarget):
     """
     Base class for geometry restraint targets.
@@ -44,20 +63,8 @@ class GeometryTarget(ModelTarget):
     def _restraint_group(
         self, edge_type: str, origin: Optional[str] = None
     ) -> Optional[Dict[str, torch.Tensor]]:
-        """Return ``restraints[edge_type][origin]``, or ``restraints[edge_type]`` when
-        ``origin`` is None (chirals); None when the group is absent or has no indices.
-
-        A model without a restraint kind lacks the group rather than holding an empty
-        one (glycines have no torsion ``all`` group, waters no bonds), and its chiral
-        group is ``{}``, so the targets read every group through this.
-        """
-        group = self.restraints.restraints.get(edge_type, {})
-        if origin is not None:
-            group = group.get(origin, {})
-        indices = group.get("indices")
-        if indices is None or len(indices) == 0:
-            return None
-        return group
+        """:func:`_restraint_group` of this target's own restraints."""
+        return _restraint_group(self.restraints, edge_type, origin)
 
     def stats(self) -> Dict[str, StatEntry]:
         """
