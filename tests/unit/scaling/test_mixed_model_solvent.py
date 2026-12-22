@@ -154,7 +154,13 @@ def test_identical_members_equal_the_single_model(structure):
     single = Scaler(first, data).initialize()
     mixed, scaler = _mixed_scaler(data, [first, first.copy()], [0.4, 0.6])
     with torch.no_grad():
-        _assert_close(scaler(mixed(data.hkl)), single(first(data.hkl)))
+        fcalc = first(data.hkl)
+        expected = single(fcalc)
+        # F_calc and the bulk solvent nearly cancel at low resolution, where each is about
+        # 20 times their sum: float32 round-off is relative to them, not to the sum.
+        protein = single(fcalc, f_sol_override=torch.zeros_like(fcalc))
+        terms = protein.abs() + (expected - protein).abs()
+        assert (scaler(mixed(data.hkl)) - expected).abs().max() <= 1e-5 * terms.max()
 
     metrics = scaler.refine_lbfgs(nsteps=1, max_iter=20)
     reference = single.refine_lbfgs(nsteps=1, max_iter=20)
