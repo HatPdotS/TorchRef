@@ -1242,6 +1242,7 @@ class ReflectionData(CrystalDataset, DebugMixin):
         min_free_per_bin: int = 50,
         seed: Optional[int] = None,
         force: bool = False,
+        twin_law: Optional[str] = None,
     ) -> None:
         """
         Generate R-free flags with resolution-stratified sampling.
@@ -1279,6 +1280,11 @@ class ReflectionData(CrystalDataset, DebugMixin):
         force : bool, optional
             Overwrite existing flags. Default False: existing flags are kept and
             the call only warns.
+        twin_law : str, optional
+            Draw the members of every twin pair under this reciprocal-space law
+            together, as Bijvoet mates are; see
+            :func:`~torchref.base.reciprocal.twinning.parse_twin_law`. Friedel-merged
+            data only.
 
         Raises
         ------
@@ -1311,6 +1317,19 @@ class ReflectionData(CrystalDataset, DebugMixin):
             n_bins=n_bins, min_per_bin=min_per_bin
         )
         group_id, n_groups = self.asu_group_indices()
+        min_free_groups = min_free_per_bin
+        if twin_law is not None:
+            # Twin mates are drawn as one group, for the reason Bijvoet mates are: a
+            # twinned prediction of either reads the other's intensity.
+            from torchref.base.reciprocal.twinning import build_twin_index, parse_twin_law
+
+            index = build_twin_index(self.hkl, parse_twin_law(twin_law), self.spacegroup)
+            mate_group = torch.where(index.found, group_id[index.index], group_id)
+            _, group_id = torch.unique(torch.minimum(group_id, mate_group), return_inverse=True)
+            group_id = group_id.to(get_int_dtype())
+            # The per-bin minimum counts unique reflections; a twin group holds two.
+            min_free_groups = -(-min_free_per_bin * (int(group_id.max()) + 1) // n_groups)
+            n_groups = int(group_id.max()) + 1
 
         # A group is eligible if any of its rows survives the validity masks;
         # spending the free quota on masked-out rows would silently shrink the
@@ -1330,7 +1349,7 @@ class ReflectionData(CrystalDataset, DebugMixin):
             group_valid,
             group_bin,
             actual_n_bins,
-            lambda n: min(n, max(min_free_per_bin, int(n * free_fraction))),
+            lambda n: min(n, max(min_free_groups, int(n * free_fraction))),
         )
 
         flags = torch.ones(len(self.resolution), dtype=dtypes.int, device=self.device)

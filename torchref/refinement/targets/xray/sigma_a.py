@@ -20,6 +20,7 @@ fused Triton kernel (``nll_sigma_obs_math``) and ``median(sigma)*0.1`` sigma cla
 """
 
 from dataclasses import dataclass
+from typing import Optional
 
 import torch
 
@@ -27,6 +28,7 @@ from torchref.base.targets.xray_likelihoods import _masked_sum, complex_var_from
 from torchref.refinement.model_error_estimation.sigma_a import (
     SigmaAEstimate,
     SigmaAEstimator,
+    TwinMates,
     sigma_a_from_data,
 )
 
@@ -62,6 +64,8 @@ class SigmaALossInputs:
         (``SigmaAXrayTarget._mean`` reads ``est.alpha``).
     sub
         The ``ReflectionSubset`` view. ``ml_full`` needs it for its parity cache key.
+    twin
+        What ``SigmaAXrayTarget._twin_mates`` returned, full-size.
     """
 
     F_obs: torch.Tensor
@@ -71,6 +75,7 @@ class SigmaALossInputs:
     sigma_obs_full: torch.Tensor
     est: SigmaAEstimate
     sub: object
+    twin: Optional[TwinMates] = None
 
     def compact(self, t: torch.Tensor) -> torch.Tensor:
         """Restrict a full-size array to this subset, in ``F_obs``'s dtype."""
@@ -125,6 +130,11 @@ class SigmaAXrayTarget(XrayTarget):
         """
         raise NotImplementedError
 
+    def _twin_mates(self, fcalc: Optional[torch.Tensor]) -> Optional[TwinMates]:
+        """Both domains' amplitudes, for a likelihood of twinned data; None otherwise.
+        Given, ``alpha`` and ``beta_model`` are fitted per domain."""
+        return None
+
     # --- shared helper the hooks may call; forward() never does ----------------
     @staticmethod
     def _alpha_centred(F_calc, est: SigmaAEstimate, sub) -> torch.Tensor:
@@ -177,6 +187,7 @@ class SigmaAXrayTarget(XrayTarget):
         # defines what sigma_A means: with it, sigma_A is the correlation with the noise-free
         # true amplitudes (Read, since Sigma_N = B - S2); without it, with the noisy data.
         # Passing it selectively gives the rows different sigma_A definitions.
+        twin = self._twin_mates(fcalc)
         est = sigma_a_from_data(
             self._data,
             F_calc_full,
@@ -184,6 +195,7 @@ class SigmaAXrayTarget(XrayTarget):
             geometry=self._geom(),
             sigma_a_max=self.sigma_a_max,
             shrink=self.shrink,
+            twin=twin,
         )
 
         F_obs = sub.select(F_obs_full)
@@ -199,6 +211,7 @@ class SigmaAXrayTarget(XrayTarget):
             sigma_obs_full=sigma_full,
             est=est,
             sub=sub,
+            twin=twin,
         )
 
     def forward(self, fcalc: torch.Tensor = None) -> torch.Tensor:

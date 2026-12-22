@@ -21,6 +21,8 @@ class NLLXrayTarget(XrayTarget):
     available and floors uncertainties at one tenth of their median.
     """
 
+    supports_twinning = True
+
     def forward(self, fcalc: torch.Tensor = None) -> torch.Tensor:
         """
         Compute the sigma-weighted Gaussian NLL.

@@ -17,6 +17,18 @@ if TYPE_CHECKING:
     from torchref.model.model import Model
 
 
+def _angle_nll(xyz: torch.Tensor, group: Dict[str, torch.Tensor]) -> torch.Tensor:
+    """Summed angle NLL of one restraint group, whose references and sigmas are stored
+    in degrees; the math layer works in radians."""
+    deg2rad = float(torch.pi / 180.0)
+    return angle_math(
+        xyz,
+        group["indices"],
+        group["references"] * deg2rad,
+        group["sigmas"] * deg2rad,
+    )
+
+
 class AngleTarget(GeometryTarget):
     """
     Angle restraint target (Gaussian NLL).
@@ -30,22 +42,12 @@ class AngleTarget(GeometryTarget):
         super().__init__(model)
 
     def forward(self) -> torch.Tensor:
-        """Summed angle NLL; 0.0 when the model has no angle restraints.
-
-        Restraint references and sigmas are stored in degrees and converted to radians
-        here -- the math layer works in radians throughout.
-        """
+        """Summed angle NLL; 0.0 when the model has no angle restraints."""
         xyz = self.model.xyz()
         a = self._restraint_group("angle", "all")
         if a is None:
             return xyz.new_zeros(())
-        deg2rad = float(torch.pi / 180.0)
-        return angle_math(
-            xyz,
-            a["indices"],
-            a["references"] * deg2rad,
-            a["sigmas"] * deg2rad,
-        )
+        return _angle_nll(xyz, a)
 
     def stats(self) -> Dict[str, StatEntry]:
         """Get angle restraint statistics; ``{}`` when there are no angles."""

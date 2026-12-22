@@ -22,7 +22,7 @@ a ``_per_refl`` and nothing else. The selectable set is
 
 """
 
-from typing import TYPE_CHECKING, Dict
+from typing import TYPE_CHECKING, Dict, Optional
 
 import torch
 
@@ -38,8 +38,10 @@ from torchref.refinement.model_error_estimation.difference_power import (
 )
 from torchref.refinement.model_error_estimation.sigma_a import (
     SigmaAEstimator,
+    TwinMates,
     epsilon_from_hkl,
 )
+from torchref.scaling.twin import CollectionTwinScaler
 from torchref.utils.stats import VERBOSITY_STANDARD, StatEntry, stat
 
 from ._util import common_geom
@@ -92,6 +94,8 @@ class CollectionDifferenceTarget(CollectionXrayTarget):
     use_set : str, optional
         Canonical 3-way subset selector ``"work"``/``"free"``/``"val"``.
     """
+
+    supports_twinning = True
 
     name: str = "difference_xray"
 
@@ -212,6 +216,8 @@ class CollectionDifferenceSigmaDTarget(CollectionDifferenceTarget):
         ``sigma_scale`` is not used: the fit takes the reported sigmas as calibrated,
         as the likelihood itself does.
     """
+
+    supports_twinning = False
 
     name: str = "difference_sigma_d_xray"
 
@@ -448,6 +454,8 @@ class CollectionMLTarget(CollectionXrayTarget):
             )
 
         n_ds = len(ctx.keys)
+        twin = self._twin_mates(ctx, centric, eps_common.to(dtype))
+        twin_kw = {} if twin is None else {"twin": twin.map(lambda t: t.reshape(-1))}
         free = torch.cat([dc[k].free.mask for k in ctx.keys])
         est = self._sigma_a.get(
             ctx.obs.reshape(-1).to(dtype),
@@ -462,13 +470,20 @@ class CollectionMLTarget(CollectionXrayTarget):
             # Always passed, as at every other call site: it is what makes sigma_A the
             # correlation with the noise-free amplitudes rather than with the noisy data.
             sigma_obs=ctx.sigma.reshape(-1).to(dtype),
+            **twin_kw,
         )
         return CollectionSigmaALossInputs(
             *ctx,
             centric=centric,
             beta=est.beta.to(dtype),
             epsilon=None if est.epsilon is None else est.epsilon.to(dtype),
+            beta_model=est.beta_model.to(dtype),
+            twin=twin,
         )
+
+    def _twin_mates(self, ctx, centric, epsilon) -> Optional[TwinMates]:
+        """Every dataset's two twin domains, for a twinned row; None otherwise."""
+        return None
 
     def _per_refl(self, ctx) -> torch.Tensor:
         """Read MLF per reflection: Rice for acentrics, folded normal for centrics.
@@ -496,3 +511,44 @@ class CollectionMLTarget(CollectionXrayTarget):
             out["beta_bin0"] = stat(bb[0].item(), VERBOSITY_STANDARD)
             out["beta_binN"] = stat(bb[-1].item(), VERBOSITY_STANDARD)
         return out
+
+
+class CollectionMLTwinTarget(CollectionMLTarget):
+    """The absolute ``ml`` channel for a twinned collection.
+
+    :class:`CollectionMLTarget`'s Read MLF with each reflection's two domains, Rice about
+    their own untwinned amplitudes at ``h`` and ``T h``, replaced by the one Rice with
+    the moments of the twinned intensity
+    (:func:`~torchref.base.targets.xray_ml_intensity.twin_moment_match`). The model error
+    is fitted per domain; the measurement variance belongs to the mixed observation and is
+    added after the match. Needs a :class:`~torchref.scaling.twin.CollectionTwinScaler`.
+    """
+
+    supports_twinning = True
+
+    def _twin_mates(self, ctx, centric, epsilon) -> TwinMates:
+        """Every dataset's untwinned amplitudes at ``h`` and ``T h``."""
+        scaler, dc, mc = self._scaler, self._dataset_collection, self._model_collection
+        if not isinstance(scaler, CollectionTwinScaler):
+            raise TypeError(f"{type(self).__name__} needs a CollectionTwinScaler")
+        F = torch.stack(
+            [
+                scaler.untwinned_mixed(
+                    dc[k].structure_factors(mc[k], recalc=False), mc[k].fractions
+                ).abs()
+                for k in ctx.keys
+            ]
+        ).to(ctx.obs.dtype)
+        return TwinMates.from_index(
+            F, centric, epsilon, scaler.twin_index, scaler.twin_fraction
+        )
+
+    def _per_refl(self, ctx) -> torch.Tensor:
+        """Read MLF at the moment-matched centre and variance of every dataset."""
+        beta_mate = ctx.beta_model[self._scaler.twin_index]
+        A, S = ctx.twin.match(
+            1.0, ctx.beta_model, ctx.epsilon, ctx.centric, mate=(1.0, beta_mate)
+        )
+        S = S + ctx.epsilon * (ctx.beta - ctx.beta_model)
+        nll = rice_per_refl(ctx.obs, A, S, ctx.centric)
+        return torch.where(torch.isfinite(nll), nll, torch.full_like(nll, 1e6))

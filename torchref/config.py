@@ -4,9 +4,8 @@ Set at import time from the environment -- ``TORCHREF_DTYPE_FLOAT`` (float32 def
 float64), ``TORCHREF_DTYPE_INT`` (int32 / int64), ``TORCHREF_DTYPE_COMPLEX``
 (complex64 / complex128), ``TORCHREF_DEVICE`` ('auto' default / 'cuda' / 'mps' / 'cpu'),
 ``TORCHREF_SIGMA_CUTOFF_ED`` (3.0), ``TORCHREF_ALIASING_TOLERANCE`` (1e-2),
-``TORCHREF_COMPILE_TARGETS``, ``TORCHREF_CACHING``
-(on by default) and ``TORCHREF_DEBUG_CHECKS`` (off) -- or at runtime by attribute
-assignment::
+``TORCHREF_CACHING`` (on by default) and ``TORCHREF_DEBUG_CHECKS`` (off) -- or at
+runtime by attribute assignment::
 
     torchref.dtypes.float = torch.float64
     torchref.device.current = torch.device('cpu')
@@ -298,53 +297,6 @@ def get_aliasing_tolerance() -> float:
     return aliasing_tolerance.value
 
 
-_DEFAULT_COMPILE_TARGETS = False
-
-
-class CompileTargetsConfig:
-    """Whether to ``torch.compile`` the quadrature X-ray target kernels.
-
-    ``compile_targets.value`` reads or sets it; initialised from
-    ``TORCHREF_COMPILE_TARGETS`` ("1"/"true"/"yes"/"on"). Applies to the full-form MLF
-    target (``--xray-mode ml_full``). Off by default because the first backward compile
-    takes minutes, so it pays only on large datasets or long and repeated runs in one
-    process. The kernels compile with ``dynamic=True``, so one compilation serves every
-    reflection count. Keep it off for float64 and gradient verification: that path is
-    the eager reference.
-    """
-
-    def __init__(self):
-        raw = os.environ.get("TORCHREF_COMPILE_TARGETS")
-        if raw is None:
-            self._value = _DEFAULT_COMPILE_TARGETS
-        else:
-            self._value = raw.strip().lower() in ("1", "true", "yes", "on")
-
-    @property
-    def value(self) -> bool:
-        """Whether quadrature target kernels are compiled with ``torch.compile``."""
-        return self._value
-
-    @value.setter
-    def value(self, flag: bool) -> None:
-        if not isinstance(flag, bool):
-            raise TypeError(
-                f"compile_targets must be a bool, got {type(flag).__name__}"
-            )
-        self._value = flag
-
-    def __repr__(self) -> str:
-        return f"CompileTargetsConfig(value={self._value})"
-
-
-compile_targets = CompileTargetsConfig()
-
-
-def get_compile_targets() -> bool:
-    """Whether to compile quadrature X-ray target kernels with ``torch.compile``."""
-    return compile_targets.value
-
-
 # ---------------------------------------------------------------------------
 # Forward-result caching
 # ---------------------------------------------------------------------------
@@ -356,9 +308,7 @@ _FALSE_STRINGS = ("0", "false", "no", "off")
 def _parse_bool_env(name: str, raw: str) -> bool:
     """Parse a boolean environment variable, rejecting anything unrecognised.
 
-    Stricter than the ``in ("1", "true", ...)`` idiom used for
-    ``TORCHREF_COMPILE_TARGETS``, which is safe only for a default-off flag: for a
-    default-on one it would turn a typo into a silent opt-out.
+    A typo in a default-on switch would otherwise turn it off silently.
     """
     value = raw.strip().lower()
     if value in _TRUE_STRINGS:

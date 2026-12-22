@@ -213,6 +213,7 @@ def test_each_mode_has_its_own_class():
     from torchref.refinement.targets.xray import (
         LeastSquaresXrayTarget,
         MLFullXrayTarget,
+        MLIntensityTwinXrayTarget,
         MLIntensityXrayTarget,
         MLNoAlphaXrayTarget,
         MLXrayTarget,
@@ -228,6 +229,7 @@ def test_each_mode_has_its_own_class():
         "ml_noalpha": MLNoAlphaXrayTarget,
         "ml_full": MLFullXrayTarget,
         "ml_i": MLIntensityXrayTarget,
+        "ml_i_twin": MLIntensityTwinXrayTarget,
         "nll_beta": NLLBetaXrayTarget,
         "nll": NLLXrayTarget,
         "nll_i": NLLIntensityXrayTarget,
@@ -269,7 +271,7 @@ def test_the_observable_is_a_row_property_not_a_flag():
         assert getattr(spec.target_cls, "observable", "amplitude") == spec.observable
         by_obs.setdefault(spec.observable, []).append(spec.name)
 
-    assert set(by_obs["intensity"]) == {"nll_i", "ml_i"}, by_obs["intensity"]
+    assert set(by_obs["intensity"]) == {"nll_i", "ml_i", "ml_i_twin"}, by_obs["intensity"]
     assert "nll" in by_obs["amplitude"]
 
     # Not a constructor flag anywhere.
@@ -313,7 +315,7 @@ def test_an_intensity_sigma_a_row_integrates_the_measurement_error():
             f"{spec.name} evaluates an amplitude likelihood on intensities"
         )
         checked.append(spec.name)
-    assert checked == ["ml_i"], checked
+    assert checked == ["ml_i", "ml_i_twin"], checked
 
 
 def test_only_the_estimator_backed_rows_own_an_estimator():

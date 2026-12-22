@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Dict, List, NamedTuple
 
 import torch
 
+from torchref._logging import get_logger
+
 from torchref.base.metrics.rfactor import rfactor_work_free
 from torchref.base.targets.xray_likelihoods import (
     SIGMA_FLOOR_ABS,
@@ -34,12 +36,16 @@ from ._util import _scale_fcalc
 if TYPE_CHECKING:
     from torchref.io.datasets.collection import DatasetCollection
     from torchref.model.model_collection import ModelCollection
+    from torchref.refinement.model_error_estimation.sigma_a import TwinMates
     from torchref.scaling.scaler_base import ScalerBase
 
 
 # Percentiles reported for the per-dataset R-factor distribution.
 _R_PERCENTILES = (0.10, 0.25, 0.50, 0.75, 0.90)
 _R_PCT_LABELS = ("p10", "p25", "p50", "p75", "p90")
+
+
+log = get_logger(__name__)
 
 
 class CollectionLossInputs(NamedTuple):
@@ -72,7 +78,9 @@ class CollectionSigmaALossInputs(NamedTuple):
     :class:`~torchref.refinement.targets.xray.sigma_a.SigmaALossInputs`. ``beta`` and
     ``epsilon`` live on the **common HKL**, shape ``(n_hkl,)``, and broadcast over the
     dataset axis: they are fitted once on the pooled free reflections of every data-model
-    pair, so one per-reflection variance serves every member.
+    pair, so one per-reflection variance serves every member. ``beta_model`` is ``beta``
+    without the measurement variance. ``twin`` holds a twinned row's two domains,
+    amplitudes ``(N, n_hkl)``.
 
     The two shapes never mix, because each class pairs its own ``_loss_inputs`` with its
     own ``_per_refl``.
@@ -86,6 +94,8 @@ class CollectionSigmaALossInputs(NamedTuple):
     centric: torch.Tensor = None
     beta: torch.Tensor = None
     epsilon: torch.Tensor = None
+    beta_model: torch.Tensor = None
+    twin: "TwinMates" = None
 
 
 class CollectionSigmaDLossInputs(NamedTuple):
@@ -126,6 +136,13 @@ class CollectionXrayTarget(Target):
         precedence over ``use_work_set``; derived from it if None.
     """
 
+    #: Whether the likelihood stays valid when the scaler is a
+    #: :class:`~torchref.scaling.twin.CollectionTwinScaler`, whose amplitudes are the
+    #: roots of twin-mixed intensities. True for the Gaussian difference rows; a Rice
+    #: row needs a twinned form (``ml_twin``), and the two-moment row needs the batched
+    #: scaler path, which a twin cannot provide.
+    supports_twinning: bool = False
+
     name: str = "collection_xray"
 
     #: Which measured column this row fits: ``"amplitude"`` or ``"intensity"``. Declared
@@ -140,8 +157,7 @@ class CollectionXrayTarget(Target):
     #: Multiplies the work-set loss. Rows carrying a likelihood whose magnitude differs
     #: from its siblings' set this so the term neither swamps nor is swamped by the
     #: restraints;
-    #: :meth:`~.intensity.CollectionTwoMomentIntensityTarget.calibrate_base_weight`
-    #: fits it against a reference target's gradient norm.
+    #: :meth:`calibrate_base_weight` fits it against a reference target's gradient norm.
     base_weight: float = 1.0
 
     def __init__(
@@ -190,6 +206,76 @@ class CollectionXrayTarget(Target):
         for bm in getattr(self._model_collection, "base_models", []):
             if hasattr(bm, "reset_cache"):
                 bm.reset_cache()
+
+    def calibrate_base_weight(
+        self, reference, parameters, ratio: float = 1.0, floor: float = 1e-12
+    ) -> float:
+        """Set ``base_weight`` so this target pushes as hard as ``reference``.
+
+        Matched on the **gradient norm** with respect to the refined parameters, not on
+        the loss value. A large loss with a flat gradient moves nothing, so loss
+        magnitude is the wrong thing to equalise; what competes with the geometry and
+        similarity restraints is the size of the step this term asks for.
+
+        This is the per-cycle gradient-ratio weighting the collection targets' base
+        weights were a stopgap for, applied once at setup rather than every cycle --
+        enough to put an intensity target and an amplitude target on the same footing,
+        which is otherwise a several-orders-of-magnitude mismatch.
+
+        Parameters
+        ----------
+        reference : Target
+            The target to match, normally the difference target already driving the
+            refinement.
+        parameters : iterable of torch.nn.Parameter
+            The parameters actually being refined; only those with ``requires_grad``
+            are used.
+        ratio : float, optional
+            Desired ratio of this target's gradient norm to the reference's. Default
+            1.0 (equal footing); below 1 makes this target the junior partner.
+        floor : float, optional
+            Guard for a vanishing reference gradient.
+
+        Returns
+        -------
+        float
+            The ``base_weight`` that was set.
+        """
+        params = [p for p in parameters if p.requires_grad]
+        if not params:
+            raise ValueError("No refinable parameters given; cannot calibrate.")
+
+        def _grad_norm(target, scale_out=1.0):
+            grads = torch.autograd.grad(
+                target.forward(), params, retain_graph=False, allow_unused=True
+            )
+            total = sum(
+                float((g.detach() ** 2).sum()) for g in grads if g is not None
+            )
+            return (total**0.5) / scale_out
+
+        saved = self.base_weight
+        self.base_weight = 1.0
+        try:
+            own = _grad_norm(self)
+        finally:
+            self.base_weight = saved
+
+        ref = _grad_norm(reference)
+        if own <= floor:
+            log.info(
+                f"  {self.name} weight calibration: own gradient is ~0, leaving "
+                f"base_weight at {self.base_weight:.4g}"
+            )
+            return self.base_weight
+
+        self.base_weight = float(ratio * max(ref, floor) / own)
+        log.info(
+            f"  {self.name} weight calibration against {reference.name}: "
+            f"|grad_ref|={ref:.4g}, "
+            f"|grad_self|={own:.4g}  ->  base_weight={self.base_weight:.4g}"
+        )
+        return self.base_weight
 
     def _scaled_amp_full(self, data, model, recalc: bool = True) -> torch.Tensor:
         """Full-size, scaled ``|F_calc|`` for one data-model pair, on the canonical

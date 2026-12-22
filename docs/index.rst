@@ -37,6 +37,7 @@ Key Features
    user_guide/targets
    user_guide/restraints
    user_guide/scaling
+   user_guide/twinning
    user_guide/naming_conventions
    user_guide/cli
    user_guide/logging

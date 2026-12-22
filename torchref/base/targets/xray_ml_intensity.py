@@ -27,12 +27,14 @@ import math
 
 import torch
 
+from ._marginal import marginal_nll
 from .xray_ml_full import N_QUAD, N_SIGMA, _gl_nodes, parity_indices
 
 __all__ = [
     "acentric_intensity_nll",
     "centric_intensity_nll",
     "ml_intensity_nll_per_refl",
+    "twin_moment_match",
 ]
 
 LOG_2PI = math.log(2.0 * math.pi)
@@ -240,15 +242,38 @@ def _window(
 
 
 def _intensity_nll(I_obs, sigma, Fc, Sigma, centric: bool, n_quad, n_sigma, li0e):
-    """Per-reflection NLL of one parity by Gauss-Legendre in ``t`` + log-sum-exp.
+    """Per-reflection NLL of one parity, on the fused kernel of the device if it has one.
+
+    An explicit ``li0e`` selects the portable form, the only one that takes it.
+    """
+    n_quad = N_QUAD if n_quad is None else n_quad
+    n_sigma = N_SIGMA if n_sigma is None else n_sigma
+    if li0e is not None:
+        return _intensity_nll_portable(
+            I_obs, sigma, Fc, Sigma, centric, n_quad, n_sigma, li0e
+        )
+    return marginal_nll(
+        I_obs,
+        sigma,
+        Fc,
+        Sigma,
+        obs_power=2,
+        centric=centric,
+        n_quad=n_quad,
+        n_sigma=n_sigma,
+    )
+
+
+def _intensity_nll_portable(
+    I_obs, sigma, Fc, Sigma, centric: bool, n_quad, n_sigma, li0e=None
+):
+    """Gauss-Legendre in ``t`` + log-sum-exp in torch ops, on any device and dtype.
 
     The window and the shift are **detached**: they only have to cover the mass and
     keep ``exp`` in range, and differentiating the negligible truncation error would
     only complicate the graph. ``t = 0`` is an interval endpoint, so the support
     boundary of the amplitude is exact.
     """
-    n_quad = N_QUAD if n_quad is None else n_quad
-    n_sigma = N_SIGMA if n_sigma is None else n_sigma
     if li0e is None:
         # dtype-ok: selects the reference log-Bessel for float64, not an allocation
         li0e = log_i0e_exact if I_obs.dtype is torch.float64 else log_i0e
@@ -399,7 +424,7 @@ def ml_intensity_nll_per_refl(
     out = torch.zeros_like(I_obs)
     for sel, centric in ((ia, False), (ic, True)):
         if sel.numel():
-            out = out.index_copy(
+            out = out.scatter(
                 0,
                 sel,
                 _intensity_nll(
@@ -414,3 +439,76 @@ def ml_intensity_nll_per_refl(
                 ),
             )
     return out
+
+
+def twin_moment_match(
+    A1: torch.Tensor,
+    A2: torch.Tensor,
+    S1: torch.Tensor,
+    S2: torch.Tensor,
+    centric1: torch.Tensor,
+    centric2: torch.Tensor,
+    twin_fraction: float,
+    self_mapped: torch.Tensor,
+):
+    """One Rice ``(A', Sigma')`` with the moments of a two-domain twin's true intensity.
+
+    The twinned error-free intensity is ``J = (1 - a) J1 + a J2``, the domains
+    independent given the model, ``J_i = t_i**2`` with ``t_i`` Rice about ``A_i`` at
+    variance ``S_i``. Its mean ``m`` and variance ``v`` are matched to a single Rice of
+    the reflection's own parity (that of domain 1): mean ``A'**2 + S'``, variance
+    ``k (S'**2 + 2 A'**2 S')`` with ``k = 2`` centric, 1 acentric. Exact at ``a = 0`` and
+    as ``S_i -> 0``; checked against the 2-D integral in
+    ``tests/unit/refinement/test_ml_intensity_twin.py``.
+
+    Parameters
+    ----------
+    A1, A2 : torch.Tensor
+        ``(N,)`` centres of the two domains, ``alpha |F_calc|`` at ``h`` and at ``T h``.
+    S1, S2 : torch.Tensor
+        ``(N,)`` complex variances ``epsilon * beta_model`` at ``h`` and at ``T h``.
+    centric1, centric2 : torch.Tensor
+        ``(N,)`` bool parities of ``h`` and ``T h``; they differ when the twin law maps a
+        centric zone onto an acentric one.
+    twin_fraction : float
+        ``a`` in ``[0, 0.5]``.
+    self_mapped : torch.Tensor
+        Bool, ``T h`` is symmetry-equivalent to ``h``. There ``J1`` and ``J2`` are one
+        number rather than independent draws, ``J = J1`` whatever ``a`` is, and
+        ``(A1, S1)`` is returned.
+
+    Returns
+    -------
+    A, S : torch.Tensor
+        ``(N,)`` centre and variance to pass to
+        :func:`ml_intensity_nll_per_refl` with ``centric1``.
+    """
+    a = float(twin_fraction)
+    I1, I2 = A1 * A1, A2 * A2
+    m1, m2 = I1 + S1, I2 + S2
+    v1 = torch.where(centric1, 2.0, 1.0) * S1 * (S1 + 2.0 * I1)
+    v2 = torch.where(centric2, 2.0, 1.0) * S2 * (S2 + 2.0 * I2)
+    k = torch.where(centric1, 2.0, 1.0).to(A1.dtype)
+    m = (1.0 - a) * m1 + a * m2
+    v = (1.0 - a) ** 2 * v1 + a**2 * v2
+    # m**2 - v/k expanded so that no term cancels: domain 1 shares the target parity and
+    # contributes exactly I1**2; the mate contributes m2**2 - v2/k, which is I2**2 for a
+    # matching parity and the closed forms below otherwise. The direct difference loses
+    # I**2 against S**2 in float32 for every weak reflection.
+    t2 = torch.where(
+        centric1 == centric2,
+        I2 * I2,
+        torch.where(
+            centric1,
+            I2 * I2 + I2 * S2 + 0.5 * S2 * S2,
+            I2 * I2 - 2.0 * I2 * S2 - S2 * S2,
+        ),
+    )
+    D = (1.0 - a) ** 2 * I1 * I1 + a**2 * t2 + 2.0 * a * (1.0 - a) * m1 * m2
+    # The floor keeps A' = D**0.25 differentiable; below it the match is the Wilson
+    # limit (A' -> 0, S' -> m), reached only for reflections ~1e-6 of their own mean.
+    root = torch.sqrt(torch.clamp(D, min=(1e-6 * m.detach()) ** 2))
+    return (
+        torch.where(self_mapped, A1, torch.sqrt(root)),
+        torch.where(self_mapped, S1, v / (k * (m + root))),
+    )

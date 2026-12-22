@@ -1,4 +1,4 @@
-"""The three production dispatch tables, checked as policy rather than as numerics.
+"""The production dispatch tables, checked as policy rather than as numerics.
 
 Separate from ``test_backends.py``, which exercises the resolver against synthetic tables.
 This file asserts things about the tables that actually ship: that each backend is available
@@ -18,11 +18,21 @@ import torch
 from torchref.base.direct_summation._backends import DS_BACKENDS
 from torchref.base.electron_density._backends import DENSITY_BACKENDS
 from torchref.base.targets._dispatch import TARGET_BACKENDS
+from torchref.base.targets._marginal import (
+    CENTRIC_AMPLITUDE_BACKENDS,
+    MARGINAL_BACKENDS,
+)
 from torchref.utils.backends import select
 
 pytestmark = pytest.mark.unit
 
-ALL_TABLES = (DENSITY_BACKENDS, DS_BACKENDS, TARGET_BACKENDS)
+ALL_TABLES = (
+    DENSITY_BACKENDS,
+    DS_BACKENDS,
+    TARGET_BACKENDS,
+    MARGINAL_BACKENDS,
+    CENTRIC_AMPLITUDE_BACKENDS,
+)
 
 ALL_BACKENDS = [
     pytest.param(t, b, id=f"{t.name.split()[0]}-{b.name}")
@@ -67,7 +77,8 @@ def test_backend_is_available_where_it_is_expected(table, backend):
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("table", ALL_TABLES, ids=lambda t: t.name.split()[0])
 def test_every_row_resolves_to_a_distinct_kernel(table):
-    """No two rows may resolve to the same function, and iso must differ from aniso.
+    """No two rows may resolve to the same function, and iso must differ from aniso unless
+    the row names one attribute twice, which is how a single-variant kernel is declared.
 
     Catches the one failure mode nothing else can: a row naming the *wrong but valid* kernel.
     If ``cpu_sphere`` pointed at ``add_isotropic_plain_var``, the accuracy tests would pass
@@ -87,11 +98,15 @@ def test_every_row_resolves_to_a_distinct_kernel(table):
         if backend.kernel is None:  # gate-only row; the call site owns the kernel
             continue
         iso, aniso = backend.resolve(False), backend.resolve(True)
-        assert iso is not aniso, (
-            f"{table.name}/{backend.name} resolves iso and aniso to the same function "
-            f"({iso.__module__}.{iso.__name__})"
-        )
-        for variant, fn in (("iso", iso), ("aniso", aniso)):
+        _, iso_attr, aniso_attr = backend.kernel
+        variants = [("iso", iso)]
+        if iso_attr != aniso_attr:
+            assert iso is not aniso, (
+                f"{table.name}/{backend.name} resolves iso and aniso to the same function "
+                f"({iso.__module__}.{iso.__name__})"
+            )
+            variants.append(("aniso", aniso))
+        for variant, fn in variants:
             key = (fn.__module__, fn.__name__)
             if key in seen:
                 other, other_variant = seen[key]
@@ -192,6 +207,32 @@ def test_density_selection_on_mps(pin, expected):
     assert got == expected
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)
+def test_marginal_likelihood_selection_on_cpu(dtype):
+    """float32 takes the Rust kernel where the installed torchref-kernels has it; float64 is
+    the eager reference. Centric amplitudes keep their closed form for both."""
+    ts = [torch.ones(4, dtype=dtype)] * 4
+    rust = MARGINAL_BACKENDS.by_name("cpu_rust")
+    fused = dtype == torch.float32 and rust.unavailable() is None
+    assert select(MARGINAL_BACKENDS, ts).name == ("cpu_rust" if fused else "portable")
+    assert select(CENTRIC_AMPLITUDE_BACKENDS, ts).name == "closed_form"
+
+
+@pytest.mark.mps
+def test_marginal_likelihood_selection_on_mps():
+    ts = [torch.ones(4, device="mps", dtype=torch.float32)] * 4
+    for table in (MARGINAL_BACKENDS, CENTRIC_AMPLITUDE_BACKENDS):
+        assert select(table, ts).name == "mps_metal"
+        assert select(table, ts, force_portable=True) is table.base
+
+
+@pytest.mark.cuda
+def test_marginal_likelihood_selection_on_cuda():
+    ts = [torch.ones(4, device="cuda", dtype=torch.float32)] * 4
+    assert select(MARGINAL_BACKENDS, ts).name == "cuda_triton"
+    assert select(CENTRIC_AMPLITUDE_BACKENDS, ts).name == "closed_form"
+
+
 @pytest.mark.parametrize("table", ALL_TABLES, ids=lambda t: t.name.split()[0])
 def test_force_portable_reaches_the_base_case_in_every_table(table):
     """The override is uniform: one flag, same meaning at every dispatch site.
@@ -234,3 +275,6 @@ def test_second_order_capability_is_declared_not_guessed():
         "cpu_sphere": True,
         "portable": True,
     }
+    for table in (MARGINAL_BACKENDS, CENTRIC_AMPLITUDE_BACKENDS):
+        for b in table.backends:
+            assert b.second_order is (b is table.base), b.name

@@ -519,8 +519,10 @@ class TestRealSpaceTargetsIntegration:
 
         with torch.no_grad():
             kept = target()
-            kept.forward()
+            before = kept.forward().item()
             model.remove_atoms("resname HOH")
-            assert kept.forward().item() == pytest.approx(
-                target().forward().item(), rel=1e-6
-            )
+            after = kept.forward()
+            # MPS does not repeat an evaluation to 1e-6.
+            rel = 1e-6 if after.device.type == "cpu" else 1e-5
+            assert after.item() == pytest.approx(target().forward().item(), rel=rel)
+            assert after.item() != pytest.approx(before, rel=10 * rel)

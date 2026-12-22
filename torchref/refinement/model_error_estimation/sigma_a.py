@@ -17,10 +17,12 @@ resolves, and nothing asserts the patch took. And keep it plain-tensor in/out (n
 
 import math
 from dataclasses import dataclass
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 
+from torchref.base.targets.xray_likelihoods import complex_var_from_beta
+from torchref.base.targets.xray_ml_intensity import twin_moment_match
 from torchref.config import get_float_dtype
 
 from ._shells import equal_count_shells as _equal_count_shells
@@ -76,6 +78,82 @@ ETA = 1e-3
 #: ``sqrt(Sigma_N/Sigma_P)`` is 1.02-1.6, so this can only fire on a shell with
 #: essentially no model amplitude. Counted when it does.
 RATIO_MAX = 25.0
+
+
+class TwinMates(NamedTuple):
+    """Both domains' model amplitudes behind each reflection of a two-domain twin.
+
+    With it the estimator fits the **per-domain** ``alpha`` and ``beta_model``. Without
+    it, twinned data against the twinned amplitude look like one domain with a smaller
+    error, since the mixture averages the two domains' independent errors.
+
+    Tensors share their last axis, the reflections; ``F_own`` and ``F_mate`` may carry a
+    leading dataset axis. Build it with :meth:`from_index`.
+
+    Attributes
+    ----------
+    F_own, F_mate : torch.Tensor
+        Untwinned scaled ``|F_calc|`` at ``h`` and at ``T h``.
+    centric_mate : torch.Tensor
+        Bool, parity of ``T h``.
+    epsilon_mate : torch.Tensor
+        Multiplicity of ``T h``.
+    self_mapped : torch.Tensor
+        Bool, ``T h`` is symmetry-equivalent to ``h``, or its mate is not on the list.
+    fraction : float
+        The twin fraction ``a``.
+    """
+
+    F_own: torch.Tensor
+    F_mate: torch.Tensor
+    centric_mate: torch.Tensor
+    epsilon_mate: torch.Tensor
+    self_mapped: torch.Tensor
+    fraction: float
+
+    @classmethod
+    def from_index(cls, F, centric, epsilon, twin_index, fraction) -> "TwinMates":
+        """Gather the mates of ``F`` (``(..., N)``, untwinned) through ``twin_index``,
+        a :attr:`TwinIndex.index <torchref.base.reciprocal.twinning.TwinIndex>`."""
+        own = torch.arange(
+            len(twin_index), dtype=twin_index.dtype, device=twin_index.device
+        )
+        return cls(
+            F_own=F,
+            F_mate=F[..., twin_index],
+            centric_mate=centric[twin_index],
+            epsilon_mate=epsilon[twin_index],
+            self_mapped=twin_index == own,
+            fraction=float(fraction),
+        )
+
+    def map(self, fn) -> "TwinMates":
+        """``fn`` applied to every tensor, first expanded to ``F_own``'s shape."""
+        *tensors, fraction = self
+        shape = self.F_own.shape
+        return TwinMates(*(fn(t.expand(shape)) for t in tensors), fraction)
+
+    def match(self, alpha, beta_model, epsilon, centric, mate=None):
+        """Centre and complex variance of the one Rice matched to the mixture, for the
+        per-domain coupling ``alpha`` and model error ``beta_model``; see
+        :func:`~torchref.base.targets.xray_ml_intensity.twin_moment_match`. Measurement
+        variance belongs to the mixed observation: add it to the result, never to
+        ``beta_model``.
+
+        ``mate`` is ``(alpha, beta_model)`` at ``T h``. Without it those of ``h`` serve
+        both, right for laws that keep the resolution, ``|T h| = |h|``."""
+        alpha_mate, beta_mate = (alpha, beta_model) if mate is None else mate
+        return twin_moment_match(
+            alpha * self.F_own,
+            alpha_mate * self.F_mate,
+            complex_var_from_beta(beta_model, epsilon),
+            complex_var_from_beta(beta_mate, self.epsilon_mate),
+            centric,
+            self.centric_mate,
+            self.fraction,
+            self.self_mapped,
+        )
+
 
 @dataclass(frozen=True)
 class SigmaAConfig:
@@ -271,7 +349,19 @@ def _grid_ladder(n: int, ratio: float, device, dtype) -> torch.Tensor:
 
 
 def _solve_sigma_a(
-    fo, fc, cen, eps, seg_lengths, seg, Sigma_N, S2, ratio, v_min, n_grid, n_stages
+    fo,
+    fc,
+    cen,
+    eps,
+    seg_lengths,
+    seg,
+    Sigma_N,
+    S2,
+    ratio,
+    v_min,
+    n_grid,
+    n_stages,
+    twin=None,
 ):
     """Per-shell ML ``v = 1 - sigma_A**2`` by a bounded geometric grid with nested zoom.
 
@@ -295,6 +385,10 @@ def _solve_sigma_a(
     Searching ``v`` rather than ``sigma_A`` is deliberate: ``1 - sigma_A**2`` is pure
     round-off once ``sigma_A`` approaches 1, so a grid in ``sigma_A`` could not resolve
     the small-variance end.
+
+    With ``twin`` (:class:`TwinMates`, aligned with ``fo``) each candidate is scored on
+    the Rice matched to the two-domain mixture. Twinning keeps the shell means, so the
+    per-domain ``alpha`` and ``beta_model`` stay on the same identity surface.
     """
     dtype, device = Sigma_N.dtype, Sigma_N.device
     n_bins = Sigma_N.numel()
@@ -319,19 +413,21 @@ def _solve_sigma_a(
             v_cand = (best_v.reshape(1, n_bins) * ladder).clamp(min=v_min, max=1.0)
 
         # objective for every candidate at once: (n_grid, n_free) -> (n_grid, n_bins)
-        beta_c = v_cand * Sigma_N.reshape(1, n_bins) + S2.reshape(1, n_bins)
-        Sigma = eps.reshape(1, -1) * beta_c[:, seg]
         # alpha from the SAME candidate, so the pair stays on the identity surface and
         # the objective is the joint one (see the docstring).
         alpha_c = (1.0 - v_cand).clamp(min=0.0, max=1.0).sqrt() * ratio_sqrt.reshape(
             1, n_bins
         )
-        nll = _rice_nll_reduced(
-            fo.reshape(1, -1),
-            alpha_c[:, seg] * fc.reshape(1, -1),
-            Sigma,
-            cen.reshape(1, -1),
-        )
+        if twin is None:
+            beta_c = v_cand * Sigma_N.reshape(1, n_bins) + S2.reshape(1, n_bins)
+            Sigma = eps.reshape(1, -1) * beta_c[:, seg]
+            centre = alpha_c[:, seg] * fc.reshape(1, -1)
+        else:
+            centre, Sigma = twin.match(
+                alpha_c[:, seg], (v_cand * Sigma_N)[:, seg], eps, cen
+            )
+            Sigma = Sigma + eps * S2[seg]
+        nll = _rice_nll_reduced(fo.reshape(1, -1), centre, Sigma, cen.reshape(1, -1))
         nll = torch.where(torch.isfinite(nll), nll, torch.full_like(nll, 1e30))
         # All candidates reduce in one call: _segsum reduces over the trailing axis, so
         # the (n_grid, n_free) block collapses to (n_grid, n_bins) without a Python loop.
@@ -459,6 +555,7 @@ def estimate_beta(
     n_stages: int = N_STAGES,
     min_bins: int = 5,
     min_per_bin: int = 40,
+    twin: Optional[TwinMates] = None,
 ) -> "SigmaAShells":
     """Per-shell Luzzati ``sigma_A``, and ``alpha``/``beta``/``beta_model`` derived from it.
 
@@ -499,6 +596,11 @@ def estimate_beta(
         Grid resolution of the bounded solve.
     min_bins, min_per_bin : int, optional
         Floor the shell count for sparse free sets.
+    twin : TwinMates, optional
+        For twinned ``F_obs``, both domains' amplitudes, tensors of length N; ``F_calc``
+        is then the twinned amplitude. ``sigma_A``, ``alpha`` and ``beta_model`` come out
+        per domain; ``beta`` is ``beta_model`` plus the measurement variance as always,
+        which is **not** the variance of the twinned observation.
 
     Returns
     -------
@@ -541,6 +643,10 @@ def estimate_beta(
         & torch.isfinite(dss_all)
         & (sig_all >= 0.0)
     )
+    if twin is not None and twin.fraction == 0.0:
+        twin = None
+    if twin is not None:
+        finite = finite & torch.isfinite(twin.F_own) & torch.isfinite(twin.F_mate)
     usable = free_mask.reshape(-1).to(torch.bool) & finite
     n_dropped = int((free_mask.reshape(-1).to(torch.bool) & ~finite).sum())
     free_idx = torch.nonzero(usable, as_tuple=True)[0]
@@ -584,6 +690,8 @@ def estimate_beta(
     sel = free_idx[order]
     fo, fc, cen = fo_all[sel], fc_all[sel], cen_all[sel]
     eps, dss, sig = eps_all[sel], dss_all[sel], sig_all[sel]
+    if twin is not None:
+        twin = twin.map(lambda t: t[sel] if t.dtype == torch.bool else t[sel].to(dtype))
 
     def segsum(x):
         # Contiguous segments (data sorted by resolution, `seg` a non-decreasing ramp),
@@ -622,7 +730,19 @@ def estimate_beta(
     # --- the one estimated parameter -----------------------------------------
     v_min = max(1.0 - float(sigma_a_max) ** 2, 1e-6)
     v, _obj = _solve_sigma_a(
-        fo, fc, cen, eps, seg_lengths, seg, Sigma_N, S2, ratio, v_min, n_grid, n_stages
+        fo,
+        fc,
+        cen,
+        eps,
+        seg_lengths,
+        seg,
+        Sigma_N,
+        S2,
+        ratio,
+        v_min,
+        n_grid,
+        n_stages,
+        twin=twin,
     )
     sigma_a_raw = (1.0 - v).clamp(min=0.0, max=1.0).sqrt()
 
@@ -757,7 +877,8 @@ class SigmaAEstimator:
             Scaled experimental sigmas. Supplying them is what makes ``beta_model``
             differ from ``beta``; with ``None`` the two coincide.
         **kwargs
-            Forwarded to :func:`estimate_beta` (``sigma_a_max``, ``shrink``, ...).
+            Forwarded to :func:`estimate_beta` (``sigma_a_max``, ``shrink``, ``twin``,
+            ...).
         """
         if self._cache is not None:
             return self._cache
@@ -816,6 +937,7 @@ def sigma_a_from_data(
     geometry: Optional[tuple] = None,
     sigma_a_max: float = SIGMA_A_MAX,
     shrink: Optional[bool] = None,
+    twin: Optional[TwinMates] = None,
 ) -> SigmaAEstimate:
     """The free-set estimate for one dataset and its scaled model amplitudes.
 
@@ -840,6 +962,9 @@ def sigma_a_from_data(
         has them cached; computed here if None.
     sigma_a_max, shrink
         The estimator's knobs, as in :class:`SigmaAConfig`, whose defaults apply.
+    twin : TwinMates, optional
+        Fit the per-domain model error of twinned data; ``f_calc_scaled`` is then the
+        twinned amplitude.
 
     Returns
     -------
@@ -867,4 +992,5 @@ def sigma_a_from_data(
         sigma_obs=sigma_obs.to(dtype).reshape(-1),
         sigma_a_max=config.sigma_a_max,
         shrink=config.shrink,
+        **({} if twin is None else {"twin": twin}),
     )

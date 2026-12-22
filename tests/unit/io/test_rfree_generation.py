@@ -201,3 +201,18 @@ def test_asu_grouping_requires_canonicalized_data():
     data.hkl = torch.tensor([[1, 2, 3], [-1, -2, -3]], dtype=torch.int32)
     with pytest.raises(RuntimeError, match="canonicalized"):
         data.asu_group_indices()
+
+
+def test_twin_law_draws_mates_together():
+    from torchref import ROOT_TORCHREF
+    from torchref.base.reciprocal.twinning import build_twin_index, parse_twin_law
+
+    data = ReflectionData()
+    data.load_mtz(f"{ROOT_TORCHREF}/tests/files/mtz/6JZA.mtz")
+    data.generate_rfree_flags(force=True, seed=0)
+    plain = float((data.rfree_flags == 0).float().mean())
+    data.generate_rfree_flags(force=True, seed=0, twin_law="k,h,-l")
+    free = data.rfree_flags == 0
+    ti = build_twin_index(data.hkl, parse_twin_law("k,h,-l"), data.spacegroup)
+    assert torch.equal(free[ti.found], free[ti.index][ti.found])
+    assert abs(float(free.float().mean()) - plain) < 0.005
