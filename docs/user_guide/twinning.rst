@@ -41,7 +41,13 @@ From Python:
    refinement.refine(macro_cycles=5)
    print(refinement.twin_fraction, refinement.get_rfactor())
 
-``Refinement.set_twin`` does the same on a refinement that already exists.
+``Refinement.set_twin`` does the same on a refinement that already exists: it replaces the
+scaler by a new :class:`~torchref.scaling.twin.TwinScaler` and fits its scale. The scaler
+holds the twin law, fixed when it is built, and the fraction;
+``refinement.twin_fraction`` reads it from there.
+
+``--with-rigid-body`` keeps the twin at every resolution cutoff. At 6 Å and below it uses the
+refinement's own X-ray mode in place of ``ml``, which cannot be twinned.
 
 Where twinning lives
 --------------------

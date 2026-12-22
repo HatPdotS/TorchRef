@@ -10,6 +10,8 @@ with ``T`` the twin law and ``a`` the volume fraction of the second domain. Ever
 serves the gather ``I[..., twin_index]`` that evaluates ``I(T h)`` on a reflection list's
 own rows: :func:`parse_twin_law` turns ``'h,-k,-h-l'`` into ``T``, :func:`build_twin_index`
 finds each reflection's mate, and :func:`twin_mix` applies the mixture.
+:func:`twin_structure_factors` applies it to complex structure factors, keeping
+domain 1's phase.
 
 Because the consumer is an intensity, the phase bookkeeping that
 :meth:`~torchref.symmetry.spacegroup.SpaceGroup.canonicalize_hkl` also returns is
@@ -33,7 +35,14 @@ __all__ = [
     "close_free_set",
     "parse_twin_law",
     "twin_mix",
+    "twin_structure_factors",
 ]
+
+#: Below this ``|F| / |F_twinned|`` the phase factor of :func:`twin_structure_factors`
+#: is held constant in the backward pass. Its derivative grows as ``|F_twinned| / |F|``: a
+#: loss of the modulus alone, where it cancels, would be left with a float32 residue of
+#: ``1e-7 / 1e-3`` at this ratio and of order 1 four decades below.
+_MIN_PHASE_RATIO = 1e-3
 
 _TERM = re.compile(r"([+-]?)(\d*)([hkl])")
 _COMPONENT = re.compile(r"(?:[+-]?\d*[hkl])+")
@@ -231,6 +240,55 @@ def twin_mix(
         ``h`` and the ``T h`` term.
     """
     return intensity + twin_fraction * (intensity[..., twin_index] - intensity)
+
+
+def twin_structure_factors(
+    F: torch.Tensor, twin_index: torch.Tensor, twin_fraction: float
+) -> torch.Tensor:
+    """The root of the twin-mixed ``|F|**2``, carried on the phase of ``F``.
+
+    Parameters
+    ----------
+    F : torch.Tensor
+        ``(..., N)`` untwinned structure factors, complex or real, reflections on the
+        last axis.
+    twin_index : torch.Tensor
+        ``(N,)`` mate rows, :attr:`TwinIndex.index`.
+    twin_fraction : float
+        ``a``, the second domain's volume fraction.
+
+    Returns
+    -------
+    torch.Tensor
+        Same shape as ``F``, and ``F`` itself at ``a = 0``. Where ``F = 0`` the domain
+        has no phase and the output takes phase 0; its modulus is ``sqrt(a) |F(T h)|``,
+        and the gradient of the modulus is finite, 0 in ``F(h)``. Where both domains
+        vanish output and gradient are 0.
+
+    Raises
+    ------
+    ValueError
+        If ``F`` does not cover the full list ``twin_index`` was built for.
+    """
+    if F.shape[-1] != len(twin_index):
+        raise ValueError(
+            f"twinning needs the full reflection list ({len(twin_index)} rows), got "
+            f"{F.shape[-1]}: the mixture gathers each reflection's mate"
+        )
+    if twin_fraction == 0.0:
+        return F
+    I = (F * F.conj()).real if F.is_complex() else F * F
+    mixed = twin_mix(I, twin_index, twin_fraction)
+    # sqrt has no derivative at 0, and torch.where would let its NaN through.
+    lit = mixed > 0
+    amplitude = torch.sqrt(torch.where(lit, mixed, torch.ones_like(mixed))) * lit
+
+    modulus = F.abs()
+    weak = modulus <= _MIN_PHASE_RATIO * amplitude.detach()
+    safe = torch.where(weak, torch.ones_like(modulus), modulus)
+    fixed = F.detach() / torch.where(modulus > 0, modulus, 1.0).detach()
+    fixed = torch.where(modulus > 0, fixed, torch.ones_like(fixed))
+    return amplitude * torch.where(weak, fixed, F / safe)
 
 
 def close_free_set(

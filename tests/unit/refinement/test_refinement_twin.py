@@ -2,8 +2,10 @@
 
 Pinned: a refused ``set_twin`` changes neither the refinement nor its data, whatever the
 reason; ``save_state``/``load_state`` bring back the twin fraction and with it the
-R-factors, and refuse a checkpoint of another twin law; a fraction estimate flagged as the
-law's other setting is not applied.
+R-factors, and refuse a checkpoint of another twin law; ``set_twin`` installs a new
+scaler and leaves the old one untwinned; the refinement reports the scaler's own
+fraction, also after ``setup_scaler``; a scaler class without a twinned form is refused; and rigid-body
+refinement keeps the twin.
 
 The law ``h,k,-l`` is not a lattice symmetry of 1DAW's cell; these checks only need a law
 that relates reflections, some of them unmeasured.
@@ -12,7 +14,7 @@ that relates reflections, some of them unmeasured.
 import pytest
 import torch
 
-from torchref.scaling.scaler import Scaler
+from torchref.scaling import Scaler, TwinScaler
 
 pytestmark = pytest.mark.integration
 
@@ -76,13 +78,54 @@ def test_state_restores_the_fraction(sample_structure_pair, tmp_path):
     assert torch.equal(untwinned.model.xyz().detach(), before)
 
 
-def test_misindexed_data_keep_the_fraction(sample_structure_pair, monkeypatch):
-    from torchref.refinement.model_error_estimation import twin_fraction
+def test_set_twin_installs_a_new_scaler(sample_structure_pair):
+    r = _refinement(sample_structure_pair, target_mode="nll")
+    old, before = r.scaler, r.get_rfactor()
+    r.set_twin(LAW, 0.4)
+    assert r.scaler is not old
+    assert type(old) is Scaler and type(r.scaler) is TwinScaler
+    assert r.xray_target_work._scaler is r.scaler
+    assert r.get_rfactor() != before
+
+
+def test_scaler_is_the_only_holder_of_the_fraction(sample_structure_pair):
+    r = _refinement(
+        sample_structure_pair, target_mode="nll", twin_law=LAW, twin_fraction=0.2
+    )
+    r.scaler.twin_fraction = 0.35
+    assert r.twin_fraction == 0.35
+    old = r.scaler
+    r.setup_scaler()
+    assert r.scaler is not old
+    assert (r.twin_law, r.twin_fraction) == (LAW, 0.35)
+
+
+def test_scaler_class_without_a_twinned_form_is_refused(sample_structure_pair):
+    class OtherScaler(Scaler):
+        pass
+
+    r = _refinement(sample_structure_pair, target_mode="nll")
+    r._scaler_class = OtherScaler
+    _assert_refused_unchanged(r, LAW, 0.1, "OtherScaler has no twinned form")
+
+
+def test_rigid_body_keeps_the_twin(sample_structure_pair, monkeypatch):
+    """Every cutoff, above and below the 6 A target switch, scales with the twin."""
+    from torchref.refinement.rigid_body_refinement import RigidBodyRefinementStep
 
     r = _refinement(
         sample_structure_pair, target_mode="nll", twin_law=LAW, twin_fraction=0.2
     )
-    flagged = twin_fraction.TwinFractionEstimate(0.5, float("nan"), 1, True)
-    monkeypatch.setattr(twin_fraction, "estimate_twin_fraction", lambda *a, **k: flagged)
-    assert r.refine_twin_fraction() is flagged
-    assert r.twin_fraction == r.scaler.twin_fraction == 0.2
+    seen = []
+    run = RigidBodyRefinementStep._run_one_cutoff
+
+    def spy(self, d_min):
+        ref = self.refinement
+        seen.append((ref.xray_mode, ref.twin_law, ref.twin_fraction))
+        return run(self, d_min)
+
+    monkeypatch.setattr(RigidBodyRefinementStep, "_run_one_cutoff", spy)
+    scaler = r.scaler
+    r.refine_rigid_body(cutoffs=[8.0, 5.0], iterations_per_step=2)
+    assert seen == [("ls_wunit_k1", LAW, 0.2), ("nll", LAW, 0.2)]
+    assert r.scaler is scaler and r.xray_mode == "nll"

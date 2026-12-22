@@ -6,6 +6,7 @@ import torch
 
 from torchref.base.targets.xray_ml_intensity import ml_intensity_nll_per_refl
 from torchref.refinement.model_error_estimation.sigma_a import TwinMates
+from torchref.scaling.twin import TwinScaler
 
 from .ml_full import MLFullXrayTarget
 from .observable import IntensityObservableMixin
@@ -83,7 +84,7 @@ class MLIntensityTwinXrayTarget(MLIntensityXrayTarget):
     def _twin_mates(self, fcalc) -> TwinMates:
         """Each reflection's untwinned amplitudes at ``h`` and ``T h``."""
         scaler = self._scaler
-        if not hasattr(scaler, "untwinned"):
+        if not isinstance(scaler, TwinScaler):
             raise TypeError(
                 f"{type(self).__name__} needs a TwinScaler (set a twin law), got "
                 f"{type(scaler).__name__}; use 'ml_i' for untwinned data"

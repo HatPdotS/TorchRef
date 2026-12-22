@@ -1,7 +1,7 @@
 """Reciprocal space functions: basis, Miller indices, symmetry, grids.
 
 Covers the reciprocal basis matrix, HKL generation and d-spacings, reciprocal-space
-("late") symmetry, and structure-factor placement/extraction on a grid.
+("late") symmetry, structure-factor placement/extraction on a grid, and twin laws.
 """
 
 from .basis import (
@@ -21,6 +21,15 @@ from .grid_operations import (
 
 from .symmetry import ReciprocalSymmetryExtractor
 
+from .twinning import (
+    TwinIndex,
+    build_twin_index,
+    close_free_set,
+    parse_twin_law,
+    twin_mix,
+    twin_structure_factors,
+)
+
 __all__ = [
     # Basis functions
     "reciprocal_basis_matrix",
@@ -33,4 +42,11 @@ __all__ = [
     "extract_structure_factor_from_grid",
     # Symmetry
     "ReciprocalSymmetryExtractor",
+    # Twinning
+    "TwinIndex",
+    "build_twin_index",
+    "close_free_set",
+    "parse_twin_law",
+    "twin_mix",
+    "twin_structure_factors",
 ]

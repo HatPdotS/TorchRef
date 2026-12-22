@@ -9,203 +9,147 @@ factor need a twinned form of their own; they say so through
 :attr:`~torchref.refinement.targets.xray.base.XrayTarget.supports_twinning`.
 
 The scaled output stays complex: its modulus is the root of the mixed intensity and its
-phase that of domain 1, which maps and written MTZ files take as the model phase.
-:meth:`_TwinMixin.untwinned` returns the per-domain scaled structure factors, which the
-twinned ML rows and the twin-fraction estimator need.
+phase that of domain 1, which maps and written MTZ files take as the model phase. The
+per-domain scaled structure factors stay available (:meth:`TwinScaler.untwinned`,
+:meth:`CollectionTwinScaler.untwinned_mixed`) for the twinned ML rows and the
+twin-fraction estimate.
 
-:meth:`_TwinMixin.convert` changes a scaler's class in place rather than copying it:
-targets and loss states already hold the scaler object, and converting it keeps all of
-them pointing at the twinned one. :func:`prepare_twinned_data` makes the matching change
-to the data: it masks reflections whose mate is unmeasured and closes the free set.
+A twin law belongs to a scaler for life: twinning a refinement means building one of
+these in place of its scaler, never altering the one it has. The scaler is the only holder of
+the law and the fraction. :func:`prepare_twinned_data` makes the matching change to the
+data: it masks reflections whose mate is unmeasured and closes the free set.
 """
 
-from typing import Optional
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
+from torchref._logging import get_logger
 from torchref.base.reciprocal.twinning import (
     TwinIndex,
     build_twin_index,
     close_free_set,
     parse_twin_law,
-    twin_mix,
+    twin_structure_factors,
 )
 
 from .collection_scaler import CollectionScaler
 from .scaler import Scaler
 
+if TYPE_CHECKING:
+    from torchref.io import ReflectionData
+    from torchref.io.datasets.collection import DatasetCollection
+    from torchref.model import Model
+    from torchref.model.model_collection import ModelCollection
+    from torchref.refinement.model_error_estimation.twin_fraction import (
+        TwinFractionEstimate,
+    )
+
+log = get_logger(__name__)
+
 __all__ = [
     "TwinScaler",
     "CollectionTwinScaler",
     "prepare_twinned_data",
-    "validated_twin_index",
 ]
 
 
-def _checked_fraction(twin_fraction: float) -> float:
-    if not 0.0 <= float(twin_fraction) <= 0.5:
-        raise ValueError(f"twin_fraction must lie in [0, 0.5], got {twin_fraction}")
-    return float(twin_fraction)
-
-
-def validated_twin_index(data, twin_law: str, twin_fraction: float = 0.0) -> TwinIndex:
-    """Check a twin law and fraction against ``data`` and build the index; changes nothing.
-
-    Parameters
-    ----------
-    data : ReflectionData
-        Supplies ``hkl`` and ``spacegroup``.
-    twin_law : str
-        Reciprocal-space law, e.g. ``'-h,-k,l'``; see
-        :func:`~torchref.base.reciprocal.twinning.parse_twin_law`.
-    twin_fraction : float, optional
-        Only checked. Default 0.
-
-    Returns
-    -------
-    TwinIndex
-        From :func:`~torchref.base.reciprocal.twinning.build_twin_index`.
-
-    Raises
-    ------
-    ValueError
-        If the law is malformed, no two-domain twin law or a symmetry of the data, if the
-        reflection list cannot be twinned, or if the fraction is outside ``[0, 0.5]``.
-    """
-    _checked_fraction(twin_fraction)
-    try:
-        return build_twin_index(data.hkl, parse_twin_law(twin_law), data.spacegroup)
-    except ValueError as err:
-        raise ValueError(f"cannot twin these data with {twin_law!r}: {err}") from err
-
-
 class _TwinMixin:
-    """Twin mixture on top of a scaler's ``forward``; see the module docstring."""
+    """The twin law, its mate index and the fraction, on top of a scaler's own state."""
 
-    #: Below this ``|F| / |F_twinned|`` the phase factor of :meth:`_twin` is held constant
-    #: in the backward pass. Its derivative grows as ``|F_twinned| / |F|``: a loss of the
-    #: modulus alone, where it cancels, would be left with a float32 residue of
-    #: ``1e-7 / 1e-3`` at this ratio and of order 1 four decades below.
-    _MIN_PHASE_RATIO = 1e-3
-
-    twin_law = None
-    twin_fraction = 0.0
-
-    @classmethod
-    def convert(cls, scaler):
-        """Turn ``scaler`` into this twin scaler **in place**; follow with
-        :meth:`set_twin` before the next forward pass.
-
-        Parameters
-        ----------
-        scaler : Scaler or CollectionScaler
-            A scaler of this class's untwinned base, initialized or not.
-
-        Returns
-        -------
-        The same object, now an instance of ``cls``.
-        """
-        base = cls.__mro__[2]
-        if not isinstance(scaler, base):
-            raise TypeError(
-                f"{cls.__name__} converts a {base.__name__}, got {type(scaler).__name__}"
+    def _init_twin(self, twin_law: str, twin_fraction: float) -> None:
+        """Index the twin mates on the scaler's data; ``ValueError`` if refused."""
+        self.twin_fraction = twin_fraction
+        data = self._data
+        try:
+            mates = build_twin_index(
+                data.hkl, parse_twin_law(twin_law), data.spacegroup
             )
-        scaler.__class__ = cls
-        return scaler
+        except ValueError as err:
+            raise ValueError(
+                f"cannot twin these data with {twin_law!r}: {err}"
+            ) from err
+        self._twin_law = twin_law
+        self.register_buffer("twin_index", mates.index, persistent=False)
+        self.register_buffer("twin_found", mates.found, persistent=False)
 
-    def set_twin(
-        self,
-        twin_law: str,
-        twin_fraction: float = 0.0,
-        index: Optional[TwinIndex] = None,
-    ) -> TwinIndex:
-        """Build the twin-mate index on the scaler's data and set the fraction.
+    @property
+    def twin_law(self) -> str:
+        """The reciprocal-space law this scaler was built with."""
+        return self._twin_law
 
-        Parameters
-        ----------
-        twin_law : str
-            Reciprocal-space law, e.g. ``'-h,-k,l'``; see
-            :func:`~torchref.base.reciprocal.twinning.parse_twin_law`.
-        twin_fraction : float, optional
-            ``a`` in ``[0, 0.5]``. Default 0, the identity.
-        index : TwinIndex, optional
-            :func:`validated_twin_index` of this law on the scaler's data, when the
-            caller has it already.
-
-        Returns
-        -------
-        TwinIndex
-            The index. Reflections whose mate is not measured (``~found``) are predicted
-            untwinned here; the caller masks them out of the targets.
-
-        Raises
-        ------
-        ValueError
-            If the law or the fraction is refused; the scaler is then unchanged.
-
-        Warnings
-        --------
-        The index is tied to the data's ``hkl`` as it is now. Filtering the data
-        afterwards invalidates it; call this again.
+    @property
+    def twin_mates(self) -> TwinIndex:
+        """Each reflection's mate row and whether it was measured. Reflections without a
+        measured mate are predicted untwinned: mask them (:func:`prepare_twinned_data`).
         """
-        idx = index
-        if idx is None:
-            idx = validated_twin_index(self._data, twin_law)
-        self.set_twin_fraction(twin_fraction)
-        self.register_buffer("twin_index", idx.index, persistent=False)
-        self.register_buffer("twin_found", idx.found, persistent=False)
-        self.twin_law = twin_law
-        return idx
+        return TwinIndex(self.twin_index, self.twin_found)
 
-    def set_twin_fraction(self, twin_fraction: float) -> None:
-        """Set ``a``, a plain float in ``[0, 0.5]`` and never an optimiser parameter:
-        fitted by gradient it is biased toward 0.5 (see
-        :mod:`torchref.refinement.model_error_estimation.twin_fraction`)."""
-        self.twin_fraction = _checked_fraction(twin_fraction)
+    @property
+    def twin_fraction(self) -> float:
+        """``a`` in ``[0, 0.5]``; assigning a value outside raises ``ValueError``.
+
+        A plain float and never an optimiser parameter: fitted by gradient it is biased
+        toward 0.5 (see
+        :mod:`torchref.refinement.model_error_estimation.twin_fraction`).
+        """
+        return self._twin_fraction
+
+    @twin_fraction.setter
+    def twin_fraction(self, value: float) -> None:
+        if not 0.0 <= float(value) <= 0.5:
+            raise ValueError(f"twin_fraction must lie in [0, 0.5], got {value}")
+        self._twin_fraction = float(value)
 
     def _twin(self, F: torch.Tensor) -> torch.Tensor:
-        """The root of the twin-mixed ``|F|**2``, carried on the phase of ``F``.
+        return twin_structure_factors(F, self.twin_index, self.twin_fraction)
 
-        ``F`` itself at ``a = 0``. Where ``F = 0`` the domain has no phase and the output
-        takes phase 0; its modulus is ``sqrt(a) |F(T h)|``, and the gradient of the
-        modulus is finite, 0 in ``F(h)``. Where both domains vanish output and gradient
-        are 0.
+    def _twin_observations(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(I_obs, I_calc, work mask)`` for the estimate, ``I_calc`` untwinned."""
+        raise NotImplementedError
+
+    def refine_twin_fraction(self) -> "TwinFractionEstimate":
+        """Re-estimate the twin fraction from the work-set intensities and apply it.
+
+        Uses :func:`~torchref.refinement.model_error_estimation.twin_fraction.estimate_twin_fraction`
+        on the **untwinned** prediction at the current coordinates and scale: a profile
+        over ``a`` with a free slope and intercept per dataset and resolution shell, not
+        a gradient step of an x-ray target, which is biased toward 0.5 by model error
+        (see that module). Amplitude-only data are squared.
+
+        Returns
+        -------
+        TwinFractionEstimate
+            The estimate, also logged, and applied unless it sets
+            ``alternative_setting``: such data need reindexing, no fraction describes
+            them, and the one in use is kept.
         """
-        if getattr(self, "twin_index", None) is None:
-            raise RuntimeError(
-                f"{type(self).__name__}: call set_twin() before forward()"
+        from torchref.refinement.model_error_estimation.twin_fraction import (
+            estimate_twin_fraction,
+        )
+
+        with torch.no_grad():
+            I_obs, I_calc, mask = self._twin_observations()
+            est = estimate_twin_fraction(
+                I_obs,
+                I_calc,
+                self.twin_index,
+                mask & torch.isfinite(I_obs) & self.twin_found,
+                4.0 * self._s_half_sq,
             )
-        if F.shape[-1] != len(self.twin_index):
-            raise ValueError(
-                f"a twin scaler needs the full reflection list ({len(self.twin_index)} "
-                f"rows), got {F.shape[-1]}: the mixture gathers each reflection's mate"
-            )
-        if self.twin_fraction == 0.0:
-            return F
-        I = (F * F.conj()).real if F.is_complex() else F * F
-        mixed = twin_mix(I, self.twin_index, self.twin_fraction)
-        # sqrt has no derivative at 0, and torch.where would let its NaN through.
-        lit = mixed > 0
-        amplitude = torch.sqrt(torch.where(lit, mixed, torch.ones_like(mixed))) * lit
-
-        modulus = F.abs()
-        weak = modulus <= self._MIN_PHASE_RATIO * amplitude.detach()
-        safe = torch.where(weak, torch.ones_like(modulus), modulus)
-        fixed = F.detach() / torch.where(modulus > 0, modulus, 1.0).detach()
-        fixed = torch.where(modulus > 0, fixed, torch.ones_like(fixed))
-        return amplitude * torch.where(weak, fixed, F / safe)
-
-    def forward(self, fcalc: torch.Tensor, f_sol_override=None) -> torch.Tensor:
-        """The base scaler's output, twin-mixed (see :meth:`_twin`)."""
-        return self._twin(super().forward(fcalc, f_sol_override=f_sol_override))
-
-    def untwinned(self, fcalc: torch.Tensor, f_sol_override=None) -> torch.Tensor:
-        """The base scaler's output: each domain's scaled structure factor."""
-        return super().forward(fcalc, f_sol_override=f_sol_override)
+        if est.alternative_setting:
+            log.warning(f"Twin fraction kept at {self.twin_fraction:.4f}")
+            return est
+        self.twin_fraction = est.twin_fraction
+        log.info(
+            f"Twin fraction estimate: {est.twin_fraction:.4f} +- {est.stderr:.4f} "
+            f"({est.n_reflections} work reflections)"
+        )
+        return est
 
     def state_dict(self, destination=None, prefix="", keep_vars=False):
-        """The base state plus ``twin_law`` and ``twin_fraction``; the index is rebuilt
-        from the data on load."""
+        """The base state plus ``twin_law`` and ``twin_fraction``; the mate index
+        follows from the law and the data and is not saved."""
         state = super().state_dict(
             destination=destination, prefix=prefix, keep_vars=keep_vars
         )
@@ -213,31 +157,93 @@ class _TwinMixin:
         state[prefix + "twin_fraction"] = self.twin_fraction
         return state
 
-    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        """Restore the saved law and fraction with the base state.
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing, unexpected, errors
+    ):
+        """Restore the saved fraction with the base state; another law is an error.
 
         The per-module hook rather than ``load_state_dict``, which torch calls only on
         the module a state is loaded into: a refinement's checkpoint reaches its scaler
         through here.
         """
         law = state_dict.pop(prefix + "twin_law", None)
-        fraction = state_dict.pop(prefix + "twin_fraction", 0.0)
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
-        if law is None:
-            return
+        fraction = state_dict.pop(prefix + "twin_fraction", None)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing, unexpected, errors
+        )
         if law == self.twin_law:
-            self.set_twin_fraction(fraction)
-        else:
-            self.set_twin(law, fraction)
+            self.twin_fraction = fraction
+        elif law is not None:
+            errors.append(
+                f"the state has twin law {law!r}, this scaler was built with "
+                f"{self.twin_law!r}"
+            )
 
 
 class TwinScaler(_TwinMixin, Scaler):
     """A :class:`~torchref.scaling.scaler.Scaler` whose prediction is twin-mixed.
 
-    Build it with :meth:`convert` from an initialized scaler (or with ``TwinScaler(...)``
-    followed by :meth:`set_twin` once the data are set). ``forward`` requires the full
-    reflection list.
+    Built and used like its base, with ``initialize()`` before the first forward pass,
+    except that ``model`` and ``data`` are required and ``forward`` takes the full
+    reflection list only.
+
+    Parameters
+    ----------
+    model, data, nbins, n_iso_coeff, device
+        As for :class:`~torchref.scaling.scaler.Scaler`.
+    twin_law : str
+        Reciprocal-space law, e.g. ``'-h,-k,l'``; see
+        :func:`~torchref.base.reciprocal.twinning.parse_twin_law`. Fixed for the life of
+        the scaler.
+    twin_fraction : float, optional
+        ``a`` in ``[0, 0.5]``. Default 0, the identity.
+
+    Raises
+    ------
+    ValueError
+        If the law is malformed, no two-domain twin law or a symmetry of the data, if
+        the reflection list cannot be twinned, or if the fraction is outside ``[0, 0.5]``.
+
+    Warnings
+    --------
+    The mate index belongs to ``data.hkl`` as it is at construction. Masking reflections
+    is fine; after reindexing or dropping rows build a new scaler.
     """
+
+    def __init__(
+        self,
+        model: "Model",
+        data: "ReflectionData",
+        nbins: int = 20,
+        n_iso_coeff: int = 6,
+        device: Optional[torch.device] = None,
+        *,
+        twin_law: str,
+        twin_fraction: float = 0.0,
+    ):
+        """See the class docstring."""
+        super().__init__(
+            model, data, nbins=nbins, n_iso_coeff=n_iso_coeff, device=device
+        )
+        self._init_twin(twin_law, twin_fraction)
+
+    def forward(self, fcalc: torch.Tensor, f_sol_override=None) -> torch.Tensor:
+        """The base scaler's output, twin-mixed; see
+        :func:`~torchref.base.reciprocal.twinning.twin_structure_factors`."""
+        return self._twin(super().forward(fcalc, f_sol_override=f_sol_override))
+
+    def untwinned(self, fcalc: torch.Tensor, f_sol_override=None) -> torch.Tensor:
+        """The base scaler's output: each domain's scaled structure factor."""
+        return super().forward(fcalc, f_sol_override=f_sol_override)
+
+    def _twin_observations(self):
+        sub = self._data.work
+        fcalc = self._data.structure_factors(self.model, recalc=True)
+        I_calc = self.untwinned(fcalc).abs() ** 2
+        observed = sub.I if sub.I is not None else sub.F**2
+        I_obs = torch.full_like(I_calc, float("nan"))
+        I_obs[sub.indices] = observed.to(I_calc.dtype)
+        return I_obs, I_calc, torch.isfinite(I_obs)
 
 
 class CollectionTwinScaler(_TwinMixin, CollectionScaler):
@@ -247,7 +253,35 @@ class CollectionTwinScaler(_TwinMixin, CollectionScaler):
     The order is the physical one: a timepoint's model is a *coherent* mixture of states
     (structure factors add within one unit cell), :meth:`forward_mixed` squares it after
     scaling, and the twin mixture of the two *incoherent* domains comes last.
+
+    Parameters
+    ----------
+    dataset_collection, model_collection, nbins, device
+        As for :class:`~torchref.scaling.collection_scaler.CollectionScaler`. One mate
+        index serves every dataset: the collection holds one shared reflection list.
+    twin_law, twin_fraction
+        As for :class:`TwinScaler`, with the same refusals.
     """
+
+    def __init__(
+        self,
+        dataset_collection: "DatasetCollection",
+        model_collection: "ModelCollection",
+        nbins: int = 20,
+        device: Optional[torch.device] = None,
+        *,
+        twin_law: str,
+        twin_fraction: float = 0.0,
+    ):
+        """See the class docstring."""
+        super().__init__(
+            dataset_collection, model_collection, nbins=nbins, device=device
+        )
+        self._init_twin(twin_law, twin_fraction)
+
+    def forward(self, fcalc: torch.Tensor, f_sol_override=None) -> torch.Tensor:
+        """The base scaler's output, twin-mixed; see :meth:`TwinScaler.forward`."""
+        return self._twin(super().forward(fcalc, f_sol_override=f_sol_override))
 
     def forward_mixed(
         self, fcalc: torch.Tensor, fractions: torch.Tensor
@@ -269,6 +303,22 @@ class CollectionTwinScaler(_TwinMixin, CollectionScaler):
             "does not support twinning"
         )
 
+    def _twin_observations(self):
+        dc, mc = self._dataset_collection, self._model_collection
+        keys = list(dc.keys())
+        I_calc = torch.stack(
+            [
+                self.untwinned_mixed(
+                    dc[k].structure_factors(mc[k], recalc=True), mc[k].fractions
+                ).abs()
+                ** 2
+                for k in keys
+            ]
+        )
+        has_I = all(dc[k].I is not None for k in keys)
+        I_obs = dc.stack_I_obs(keys) if has_I else dc.stack_F_obs(keys) ** 2
+        return I_obs.to(I_calc.dtype), I_calc, dc.stack_masks(keys, use_set="work")
+
 
 def prepare_twinned_data(data, index: TwinIndex, close_free: bool = True) -> int:
     """Mask the reflections a twin scaler cannot predict and close the free set.
@@ -280,7 +330,7 @@ def prepare_twinned_data(data, index: TwinIndex, close_free: bool = True) -> int
         ``masks["twin_mate"]`` (False where the mate is unmeasured) and, with
         ``close_free``, new ``rfree_flags`` (1 work, 0 free).
     index : TwinIndex
-        From :meth:`_TwinMixin.set_twin`.
+        The scaler's ``twin_mates``.
     close_free : bool, optional
         Move each work reflection whose mate is free into the free set, so that no free
         reflection is predicted from a working one. Default True.

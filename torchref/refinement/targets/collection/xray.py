@@ -41,6 +41,7 @@ from torchref.refinement.model_error_estimation.sigma_a import (
     TwinMates,
     epsilon_from_hkl,
 )
+from torchref.scaling.twin import CollectionTwinScaler
 from torchref.utils.stats import VERBOSITY_STANDARD, StatEntry, stat
 
 from ._util import common_geom
@@ -528,7 +529,7 @@ class CollectionMLTwinTarget(CollectionMLTarget):
     def _twin_mates(self, ctx, centric, epsilon) -> TwinMates:
         """Every dataset's untwinned amplitudes at ``h`` and ``T h``."""
         scaler, dc, mc = self._scaler, self._dataset_collection, self._model_collection
-        if not hasattr(scaler, "untwinned_mixed"):
+        if not isinstance(scaler, CollectionTwinScaler):
             raise TypeError(f"{type(self).__name__} needs a CollectionTwinScaler")
         F = torch.stack(
             [

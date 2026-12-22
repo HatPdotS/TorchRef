@@ -147,87 +147,44 @@ def setup_scaler(
     twin_fraction=0.0,
     close_free_set=True,
 ):
-    """Create a CollectionScaler with per-component solvent models.
+    """Create and fit a CollectionScaler with per-component solvent models.
 
-    With ``twin_law`` the scaler is a
-    :class:`~torchref.scaling.twin.CollectionTwinScaler`, set before the first fit so the
-    scale is fitted to the twinned prediction. Every dataset then masks the reflections
+    With ``twin_law`` it is a :class:`~torchref.scaling.twin.CollectionTwinScaler`, so
+    the scale is fitted to the twinned prediction. Every dataset then masks the reflections
     whose mate is unmeasured (``masks["twin_mate"]``) and, with ``close_free_set``, moves
     each work reflection whose mate is free into the free set. One index serves every
     dataset: the collection canonicalises one shared reflection list.
     """
-    from torchref.scaling import CollectionScaler
-
-    scaler = CollectionScaler(
-        dataset_collection=dataset_collection,
-        model_collection=model_collection,
-        device=device,
+    from torchref.scaling import (
+        CollectionScaler,
+        CollectionTwinScaler,
+        prepare_twinned_data,
     )
-    if twin_law is not None:
-        from torchref.scaling.twin import CollectionTwinScaler, prepare_twinned_data
 
-        index = CollectionTwinScaler.convert(scaler).set_twin(twin_law, twin_fraction)
+    if twin_law is None:
+        scaler = CollectionScaler(dataset_collection, model_collection, device=device)
+    else:
+        scaler = CollectionTwinScaler(
+            dataset_collection,
+            model_collection,
+            device=device,
+            twin_law=twin_law,
+            twin_fraction=twin_fraction,
+        )
+        mates = scaler.twin_mates
         for key in dataset_collection.keys():
             n_moved = prepare_twinned_data(
-                dataset_collection[key], index, close_free_set
+                dataset_collection[key], mates, close_free_set
             )
             log.info(f"  {key}: {n_moved} work reflections moved to the free set")
         log.info(
-            f"Twin law {twin_law}: mate measured for {int(index.found.sum())}/"
-            f"{len(index.found)} reflections"
+            f"Twin law {twin_law}: mate measured for {int(mates.found.sum())}/"
+            f"{len(mates.found)} reflections"
         )
     scaler.initialize()
     scaler.screen_solvent_params_joint()
     scaler.refine_lbfgs_joint()
     return scaler
-
-
-def estimate_twin_fraction(dataset_collection, model_collection, scaler):
-    """Estimate the twin fraction from every dataset's work-set intensities and set it.
-
-    Pools the dark and light intensities against their own **untwinned** model
-    intensities, with a free scale and offset per dataset and resolution shell; see
-    :func:`~torchref.refinement.model_error_estimation.twin_fraction.estimate_twin_fraction`.
-    The difference target is never used: its gradient in the fraction is biased toward
-    0.5 by the light model's error. Amplitude-only data are squared. The fraction in
-    use is kept when the estimate sets ``alternative_setting``: the data then need
-    reindexing and no fraction describes them.
-    """
-    import torch
-
-    from torchref.refinement.model_error_estimation.twin_fraction import (
-        estimate_twin_fraction as estimate,
-    )
-    from torchref.refinement.targets.collection._util import common_geom
-
-    dc, mc = dataset_collection, model_collection
-    keys = list(dc.keys())
-    with torch.no_grad():
-        I_calc = torch.stack(
-            [
-                scaler.untwinned_mixed(
-                    dc[k].structure_factors(mc[k], recalc=True), mc[k].fractions
-                ).abs()
-                ** 2
-                for k in keys
-            ]
-        )
-        has_I = all(dc[k].I is not None for k in keys)
-        I_obs = dc.stack_I_obs(keys) if has_I else dc.stack_F_obs(keys) ** 2
-        I_obs = I_obs.to(I_calc.dtype)
-        mask = dc.stack_masks(keys, use_set="work") & scaler.twin_found
-        mask &= torch.isfinite(I_obs)
-        dss = common_geom(dc[keys[0]])[1]
-        est = estimate(I_obs, I_calc, scaler.twin_index, mask, dss)
-    if est.alternative_setting:
-        log.warning(f"  Twin fraction kept at {scaler.twin_fraction:.4f}")
-        return est
-    scaler.set_twin_fraction(est.twin_fraction)
-    log.info(
-        f"  Twin fraction (pooled work-set intensities): {est.twin_fraction:.4f} "
-        f"+- {est.stderr:.4f}"
-    )
-    return est
 
 
 def setup_dark_scaler(model_dark, data_dark, device):
@@ -316,6 +273,7 @@ def setup_loss_state(
         CollectionMLTwinTarget,
     )
     from torchref.refinement.targets.similarity import CoordinateSimilarityTarget
+    from torchref.scaling import CollectionTwinScaler
 
     state = LossState(device=device)
 
@@ -325,7 +283,7 @@ def setup_loss_state(
     diff_target = CollectionDifferenceTarget(
         dataset_collection, model_collection, scaler=scaler,
     )
-    twinned = hasattr(scaler, "untwinned_mixed")
+    twinned = isinstance(scaler, CollectionTwinScaler)
     rows = {"difference": diff_target}
     if not twinned:
         rows["difference_sd"] = CollectionDifferenceSigmaDTarget(
@@ -1448,7 +1406,7 @@ Examples:
         close_free_set=not args.keep_free_set,
     )
     if args.refine_twin_fraction:
-        estimate_twin_fraction(dc, mc, scaler)
+        scaler.refine_twin_fraction()
         scaler.refine_lbfgs_joint()
 
     if enabled(log, logging.INFO):
@@ -1535,7 +1493,7 @@ Examples:
             # Update solvent masks and re-refine scaler jointly
             scaler.update_solvent()
             if args.refine_twin_fraction:
-                estimate_twin_fraction(dc, mc, scaler)
+                scaler.refine_twin_fraction()
             scaler.refine_lbfgs_joint()
 
             if enabled(log, logging.INFO):

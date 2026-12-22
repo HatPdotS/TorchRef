@@ -154,32 +154,34 @@ def test_recovers_known_fraction_on_6jza(twinned_6jza):
 @pytest.mark.integration
 def test_twin_scaler_targets(twinned_6jza):
     from torchref.refinement.targets.xray import create_xray_target
-    from torchref.scaling import Scaler
-    from torchref.scaling.twin import TwinScaler
+    from torchref.scaling import Scaler, TwinScaler
 
     data, model, _ = twinned_6jza
-    scaler = Scaler(model, data)
+
+    def targets(scaler, *modes):
+        return [
+            create_xray_target(data=data, model=model, scaler=scaler, mode=m)
+            for m in modes
+        ]
+
+    untwinned = Scaler(model, data)
+    untwinned.initialize()
+    scaler = TwinScaler(model, data, twin_law="k,h,-l")
     scaler.initialize()
-    nll_i = create_xray_target(data=data, model=model, scaler=scaler, mode="nll_i")
-    ml_i = create_xray_target(data=data, model=model, scaler=scaler, mode="ml_i")
-    twin_ml = create_xray_target(
-        data=data, model=model, scaler=scaler, mode="ml_i_twin"
-    )
+    scaler.load_state_dict(untwinned.state_dict())
+    nll_i, twin_ml = targets(scaler, "nll_i", "ml_i_twin")
     with torch.no_grad():
-        plain, plain_ml = float(nll_i()), float(ml_i())
+        plain, plain_ml, refused = targets(untwinned, "nll_i", "ml_i", "ml_i_twin")
         with pytest.raises(TypeError, match="TwinScaler"):
-            twin_ml()
-        TwinScaler.convert(scaler).set_twin("k,h,-l", 0.0)
-        assert float(nll_i()) == plain
-        for t in (ml_i, twin_ml):
-            t.maintenance()
-        assert float(twin_ml()) == pytest.approx(plain_ml, rel=1e-5)
+            refused()
+        assert float(nll_i()) == float(plain())
+        assert float(twin_ml()) == pytest.approx(float(plain_ml()), rel=1e-5)
     # Each fraction is compared with the scale fitted to it, as refinement does: with
     # the scale left unfitted, its errors are shared by h and T h, and the moment match,
     # which takes the domains' errors as independent, is overconfident.
     fits = {}
     for a in (0.0, 0.3):
-        scaler.set_twin_fraction(a)
+        scaler.twin_fraction = a
         scaler.refine_lbfgs()
         nll_i.maintenance()
         twin_ml.maintenance()

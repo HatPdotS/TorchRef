@@ -27,7 +27,7 @@ from torchref.refinement.targets.collection import (
     CollectionMLTarget,
     CollectionMLTwinTarget,
 )
-from torchref.scaling.twin import CollectionTwinScaler
+from torchref.scaling import CollectionScaler, CollectionTwinScaler
 
 pytestmark = pytest.mark.integration
 
@@ -57,10 +57,12 @@ def pair(loaded_reflection_data, sample_structure_pair):
     return dc, mc
 
 
-def _scaler(dc, mc):
-    from torchref.scaling import CollectionScaler
-
-    return CollectionScaler(dc, mc).initialize()
+def _scaler(dc, mc, fraction=None):
+    if fraction is None:
+        return CollectionScaler(dc, mc).initialize()
+    return CollectionTwinScaler(
+        dc, mc, twin_law=LAW, twin_fraction=fraction
+    ).initialize()
 
 
 def _loss_and_grad(target, model):
@@ -82,7 +84,7 @@ def test_zero_fraction_reproduces_the_untwinned_rows(pair, plain_cls, twin_cls):
     scaler = _scaler(dc, mc)
     light = mc.base_models[1]
     l0, g0 = _loss_and_grad(plain_cls(dc, mc, scaler=scaler), light)
-    CollectionTwinScaler.convert(scaler).set_twin(LAW, 0.0)
+    scaler = _scaler(dc, mc, 0.0)
     twin = twin_cls(dc, mc, scaler=scaler)
     l1, g1 = _loss_and_grad(twin, light)
     # On MPS the untwinned row differs from its own repeat by about 1e-5 of the loss and
@@ -93,7 +95,7 @@ def test_zero_fraction_reproduces_the_untwinned_rows(pair, plain_cls, twin_cls):
     tol = 1e-5 if on_cpu else 3e-3
     assert float((g1 - g0).abs().max()) <= tol * float(g0.abs().max())
 
-    scaler.set_twin_fraction(0.3)
+    scaler.twin_fraction = 0.3
     twin.maintenance()
     l2, g2 = _loss_and_grad(twin, light)
     assert l2 != l0
@@ -102,8 +104,8 @@ def test_zero_fraction_reproduces_the_untwinned_rows(pair, plain_cls, twin_cls):
 
 def test_scaled_amplitude_is_twinned(pair):
     dc, mc = pair
-    scaler = _scaler(dc, mc)
-    idx = CollectionTwinScaler.convert(scaler).set_twin(LAW, 0.25).index
+    scaler = _scaler(dc, mc, 0.25)
+    idx = scaler.twin_index
     target = CollectionDifferenceIntensityTarget(dc, mc, scaler=scaler)
     with torch.no_grad():
         amp = target._scaled_amp_full(dc["light"], mc["light"])
@@ -117,8 +119,8 @@ def test_scaled_amplitude_is_twinned(pair):
 
 def test_measurement_variance_is_not_averaged_over_the_domains(pair):
     dc, mc = pair
-    scaler = _scaler(dc, mc)
-    index = CollectionTwinScaler.convert(scaler).set_twin(LAW, 0.4).index
+    scaler = _scaler(dc, mc, 0.4)
+    index = scaler.twin_index
     target = CollectionMLTwinTarget(dc, mc, scaler=scaler)
     with torch.no_grad():
         ctx = target._loss_inputs()
@@ -143,9 +145,8 @@ def test_refusals(pair):
     scaler = _scaler(dc, mc)
     with pytest.raises(TypeError, match="CollectionTwinScaler"):
         CollectionMLTwinTarget(dc, mc, scaler=scaler)()
-    CollectionTwinScaler.convert(scaler).set_twin(LAW, 0.1)
     with pytest.raises(NotImplementedError, match="two-moment"):
-        scaler.forward_batched(None, None)
+        _scaler(dc, mc, 0.1).forward_batched(None, None)
 
 
 def test_calibration_log_names_the_row(pair, caplog):
@@ -161,25 +162,19 @@ def test_calibration_log_names_the_row(pair, caplog):
 
 
 def test_misindexed_data_keep_the_fraction(pair, monkeypatch):
-    from torchref.cli.collection_difference_refine import (
-        estimate_twin_fraction,
-        setup_scaler,
-    )
+    from torchref.cli.collection_difference_refine import setup_scaler
     from torchref.refinement.model_error_estimation import twin_fraction
 
     dc, mc = pair
     scaler = setup_scaler(dc, mc, dc["dark"].device, twin_law=LAW, twin_fraction=0.2)
     flagged = twin_fraction.TwinFractionEstimate(0.5, float("nan"), 1, True)
     monkeypatch.setattr(twin_fraction, "estimate_twin_fraction", lambda *a, **k: flagged)
-    assert estimate_twin_fraction(dc, mc, scaler).alternative_setting
+    assert scaler.refine_twin_fraction().alternative_setting
     assert scaler.twin_fraction == 0.2
 
 
 def test_difference_refine_setup_masks_closes_and_estimates(pair):
-    from torchref.cli.collection_difference_refine import (
-        estimate_twin_fraction,
-        setup_scaler,
-    )
+    from torchref.cli.collection_difference_refine import setup_scaler
 
     dc, mc = pair
     free_before = {k: dc[k].rfree_flags == 0 for k in dc.keys()}
@@ -192,6 +187,6 @@ def test_difference_refine_setup_masks_closes_and_estimates(pair):
         free = data.rfree_flags == 0
         assert bool(free[free_before[key]].all())
         assert torch.equal(free[found], free[idx][found])
-    est = estimate_twin_fraction(dc, mc, scaler)
+    est = scaler.refine_twin_fraction()
     assert 0.0 <= est.twin_fraction < 0.1
     assert scaler.twin_fraction == est.twin_fraction
