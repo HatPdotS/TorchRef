@@ -85,10 +85,12 @@ def test_zero_fraction_reproduces_the_untwinned_rows(pair, plain_cls, twin_cls):
     CollectionTwinScaler.convert(scaler).set_twin(LAW, 0.0)
     twin = twin_cls(dc, mc, scaler=scaler)
     l1, g1 = _loss_and_grad(twin, light)
-    # On MPS the untwinned row differs from its own repeat by up to 1e-3 of the largest
-    # gradient, so only the CPU can hold the two rows to round-off.
-    tol = 1e-5 if g0.device.type == "cpu" else 3e-3
-    assert l1 == pytest.approx(l0, rel=1e-5)
+    # On MPS the untwinned row differs from its own repeat by about 1e-5 of the loss and
+    # up to 1e-3 of the largest gradient, so only the CPU can hold the two rows to
+    # round-off.
+    on_cpu = g0.device.type == "cpu"
+    assert l1 == pytest.approx(l0, rel=1e-5 if on_cpu else 1e-4)
+    tol = 1e-5 if on_cpu else 3e-3
     assert float((g1 - g0).abs().max()) <= tol * float(g0.abs().max())
 
     scaler.set_twin_fraction(0.3)
