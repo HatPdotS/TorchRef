@@ -160,21 +160,24 @@ def _drho(J, I_obs, sigma, Fc, inv_S, centric: bool):
 def _curvature(J, sigma, Fc, inv_S, centric: bool):
     """``-d2 rho / dJ2``, from the same approximations as :func:`_drho`. At least
     ``1 / sigma**2``: the model term is concave too.
+
+    The model term is ``(Fc / Sigma)**4`` over a cube of about ``t Fc / Sigma``. The
+    fourth power alone overflows float32 for ``Fc / Sigma > 4e9``, so each square is
+    divided before the two are multiplied.
     """
-    a4 = (Fc * inv_S) ** 4
+    a2 = (Fc * inv_S) ** 2
     if centric:
         y = torch.sqrt(J) * Fc * inv_S
         yc = torch.clamp(y, min=0.05)
         th = torch.tanh(yc)
-        shape = torch.where(
+        model = 0.25 * torch.where(
             y < 0.05,
-            2.0 / 3.0 - (8.0 / 15.0) * y * y,
-            (th - yc * (1.0 - th * th)) / yc**3,
+            a2 * a2 * (2.0 / 3.0 - (8.0 / 15.0) * y * y),
+            (a2 / yc) * (a2 / (yc * yc)) * (th - yc * (1.0 - th * th)),
         )
-        model = 0.25 * a4 * shape
     else:
-        q = torch.sqrt(4.0 * J * (Fc * inv_S) ** 2 + 2.25)
-        model = 4.0 * a4 / (q * (0.5 + q) ** 2)
+        q = torch.sqrt(4.0 * J * a2 + 2.25)
+        model = 4.0 * (a2 / q) * (a2 / (0.5 + q) ** 2)
     return 1.0 / (sigma * sigma) + model
 
 

@@ -257,18 +257,34 @@ def test_gradient_matches_finite_differences_of_the_reference(centric):
     assert ((gS - fdS).abs() * S).max().item() < 1e-5
 
 
-def test_gradients_are_finite_at_the_degenerate_corners():
-    """Zero model amplitude, zero and negative intensity, and a measurement with no
-    stated error all reach the optimiser as finite numbers."""
-    I = torch.tensor([0.0, -3.0, 4.0, 0.0, 25.0, 1e-12], dtype=DT)
-    sig = torch.tensor([1.0, 1.0, 0.0, 0.0, 1e-9, 2.0], dtype=DT)
-    Fc = torch.tensor([0.0, 0.0, 2.0, 0.0, 5.0, 3.0], dtype=DT, requires_grad=True)
-    S = torch.tensor([1.0, 2.0, 1.0, 1.0, 1e-30, 1.0], dtype=DT, requires_grad=True)
-    flags = torch.tensor([False, True, False, True, False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_gradients_are_finite_at_the_degenerate_corners(dtype):
+    """Zero model amplitude, zero and negative intensity, a measurement with no stated
+    error and a model with none, in both parities, all reach the optimiser as finite
+    numbers."""
+    I = torch.tensor([0.0, -3.0, 4.0, 0.0, 25.0, 25.0, 1e-12], dtype=dtype)
+    sig = torch.tensor([1.0, 1.0, 0.0, 0.0, 1e-9, 1e-9, 2.0], dtype=dtype)
+    Fc = torch.tensor([0.0, 0.0, 2.0, 0.0, 5.0, 5.0, 3.0], dtype=dtype)
+    S = torch.tensor([1.0, 2.0, 1.0, 1.0, 1e-30, 1e-30, 1.0], dtype=dtype)
+    Fc.requires_grad_()
+    S.requires_grad_()
+    flags = torch.tensor([False, True, False, True, False, True, True])
     out = K.ml_intensity_nll_per_refl(I, sig, Fc, S, flags)
     assert torch.isfinite(out).all(), out
     gF, gS = torch.autograd.grad(out.sum(), (Fc, S))
     assert torch.isfinite(gF).all() and torch.isfinite(gS).all()
+
+
+@pytest.mark.parametrize("centric", [False, True])
+def test_float32_nll_survives_a_vanishing_model_error(centric):
+    """At ``Fc / Sigma = 5e10``, whose fourth power float32 cannot hold, the float32 NLL
+    is the float64 one to the few ulps of ``t`` the integrand is wide."""
+
+    def nll(dtype):
+        x = [torch.tensor([v], dtype=dtype) for v in (25.0, 1.0, 5.0, 1e-10)]
+        return K.ml_intensity_nll_per_refl(*x, torch.tensor([centric])).item()
+
+    assert nll(torch.float32) == pytest.approx(nll(torch.float64), abs=0.02)
 
 
 # ---------------------------------------------------------------------------
