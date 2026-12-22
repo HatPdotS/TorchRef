@@ -20,19 +20,6 @@ from torchref.base.targets.xray_likelihoods import (
 DT = torch.float64
 
 
-@pytest.fixture(autouse=True)
-def _no_compile():
-    """Keep this module eager. ``torch.compile`` costs ~10-25 s the first time and
-    these tests are about the maths, not the fusion; the compiled path gets its own
-    test below, which asserts it agrees with eager."""
-    import torchref.config as cfg
-
-    prev = cfg.compile_targets.value
-    cfg.compile_targets.value = False
-    yield
-    cfg.compile_targets.value = prev
-
-
 def _t(*vals):
     return [torch.as_tensor(np.asarray(v, dtype=np.float64), dtype=DT) for v in vals]
 
@@ -352,8 +339,7 @@ def test_float32_runs_and_tracks_float64():
 
 @pytest.mark.parametrize("n", [0, 1, 2, 5])
 def test_degenerate_sizes(n):
-    """Empty and size-1 inputs must work: a dataset can have very few centrics, and
-    size 1 is also where torch.compile's 0/1 specialisation would bite."""
+    """Empty and size-1 inputs must work: a dataset can have very few centrics."""
     F_obs, sig, Fc, Sigma = (torch.full((n,), v, dtype=DT) for v in (5.0, 1.0, 4.0, 2.0))
     cen = torch.zeros(n, dtype=torch.bool)
     out = F.ml_full_nll_per_refl(F_obs, sig, Fc, Sigma, cen, li0=F.log_i0_exact)
@@ -362,111 +348,7 @@ def test_degenerate_sizes(n):
 
 
 # ---------------------------------------------------------------------------
-# 6. the compiled path
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.slow
-def test_compiled_path_matches_eager_and_does_not_recompile_per_size():
-    """The fused kernel must agree with eager, and one compilation must serve every
-    reflection count.
-
-    Only the leading dimension varies (``n_quad``, dtype and device are fixed), so
-    ``dynamic=True`` is sufficient and no chunking/padding layer is needed. This
-    pins that: ``unique_graphs`` must not grow as sizes change.
-    """
-    import torchref.config as cfg
-    from torch._dynamo.utils import counters
-
-    torch.manual_seed(0)
-
-    def inputs(n):
-        g = torch.Generator().manual_seed(n)
-        return (
-            torch.rand(n, generator=g) * 100 + 1,
-            torch.rand(n, generator=g) * 5 + 0.5,
-            torch.rand(n, generator=g) * 100 + 1,
-            torch.rand(n, generator=g) * 500 + 10,
-        )
-
-    cfg.compile_targets.value = False
-    eager = {n: F.acentric_nll(*inputs(n)) for n in (37, 1000, 4096)}
-
-    F._COMPILED.clear()
-    counters.clear()
-    cfg.compile_targets.value = True
-    try:
-        seen = []
-        for n in (37, 1000, 4096):
-            got = F.acentric_nll(*inputs(n))
-            seen.append(counters["stats"].get("unique_graphs", 0))
-            assert torch.allclose(got, eager[n], atol=1e-4, rtol=1e-4), f"n={n}"
-        assert seen[-1] == seen[0], (
-            f"recompiled as the reflection count changed: unique_graphs {seen}"
-        )
-    finally:
-        cfg.compile_targets.value = False
-        F._COMPILED.clear()
-
-
-def test_compile_switch_is_respected_and_float64_stays_eager():
-    """float64 must bypass the compiled float32 kernel (it is the reference path)."""
-    import torchref.config as cfg
-
-    x = [torch.rand(64, dtype=torch.float64) * 10 + 1 for _ in range(4)]
-    cfg.compile_targets.value = True
-    try:
-        F._COMPILED.clear()
-        F.acentric_nll(*x)
-        assert not F._COMPILED, "float64 should not have triggered a compile"
-    finally:
-        cfg.compile_targets.value = False
-        F._COMPILED.clear()
-
-
-def test_a_compiled_kernel_that_fails_degrades_to_eager_once(monkeypatch):
-    """``torch.compile`` builds lazily, so codegen fails on the first call, not at
-    construction. That call must fall back to eager with one
-    ``TorchRefDegradationWarning`` and later calls must stay eager without warning.
-    """
-    import warnings
-
-    import torchref.config as cfg
-    from torchref.utils.backends import TorchRefDegradationWarning
-
-    def failing_build(fn, **kwargs):
-        def compiled(*args):
-            raise RuntimeError("codegen failed")
-
-        return compiled
-
-    g = torch.Generator().manual_seed(0)
-    x = [torch.rand(64, generator=g) * 10 + 1 for _ in range(4)]
-    expected = F._acentric_nll_eager(*x, F.N_QUAD, F.N_SIGMA, F.log_i0)
-
-    monkeypatch.setattr(torch, "compile", failing_build)
-    cfg.compile_targets.value = True
-    try:
-        F._COMPILED.clear()
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            first = F.acentric_nll(*x)
-            second = F.acentric_nll(*x)
-        degraded = [
-            w for w in caught if issubclass(w.category, TorchRefDegradationWarning)
-        ]
-        assert len(degraded) == 1
-        assert "codegen failed" in str(degraded[0].message)
-        torch.testing.assert_close(first, expected)
-        torch.testing.assert_close(second, expected)
-        assert F._COMPILED[(F.N_QUAD, float(F.N_SIGMA))] is None
-    finally:
-        cfg.compile_targets.value = False
-        F._COMPILED.clear()
-
-
-# ---------------------------------------------------------------------------
-# 7. the Luzzati mean coupling alpha
+# 6. the Luzzati mean coupling alpha
 # ---------------------------------------------------------------------------
 
 

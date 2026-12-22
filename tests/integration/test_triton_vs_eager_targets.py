@@ -45,11 +45,17 @@ _TARGET_TOLERANCES: Dict[str, Tuple[float, float]] = {
 
 #: The x-ray modes whose loss has a Triton kernel: ``nll`` routes to
 #: ``torchref.base.targets.triton.xray_nll``, ``ls`` and ``ls_wunit_k1`` to
-#: ``triton.xray_ls``. The sigma_A family (``ml``, ``ml_noalpha``, ``ml_full``,
-#: ``nll_beta``) is eager-only, so an A/B on those would compare the reference against
+#: ``triton.xray_ls``, ``ml_full`` and ``ml_i`` to ``triton.xray_ml``. ``ml``,
+#: ``ml_noalpha`` and ``nll_beta`` are eager-only, so an A/B on those would compare the reference against
 #: itself in the loss and add nothing over the density-splat coverage the ``xray`` param
 #: below already gives.
-_TRITON_XRAY_MODES: Tuple[str, ...] = ("nll", "ls", "ls_wunit_k1")
+_TRITON_XRAY_MODES: Tuple[str, ...] = (
+    "nll",
+    "ls",
+    "ls_wunit_k1",
+    "ml_full",
+    "ml_i",
+)
 
 
 def _triton_xray_modes() -> Tuple[str, ...]:
@@ -319,9 +325,8 @@ def test_triton_matches_eager_xray_modes(target_mode, _1daw_pair):
 
     Builds a fresh refinement per mode, since the mode is a constructor argument.
 
-    The list is three of the seven selectable modes, and it is short for a reason: the
-    sigma_A family (``ml``, ``ml_noalpha``, ``ml_full``, ``nll_beta``) is eager-only, so
-    there is nothing to compare. It previously read
+    The rest of the modes (``ml``, ``ml_noalpha``, ``nll_beta``, ``nll_i``) are
+    eager-only, so there is nothing to compare. It previously read
     ``["bhattacharyya", "rice", "ls", "gaussian"]`` -- three names that no longer resolve
     (bhattacharyya and rice were deleted, gaussian was renamed to nll). Because this test is
     CUDA-marked it cannot run on an sm_61 host, so those three sat here erroring at setup and
