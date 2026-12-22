@@ -37,8 +37,8 @@ declares which measured column it compares against (``spec.observable``).
 - ``ml_noalpha`` — as ``ml`` with the Luzzati mean coupling fixed at 1.
 - ``ml_full`` — full-form MLF: marginalises the unknown error-free amplitude
   instead of inflating the variance. Roughly 4× the cost.
-  On float32 it runs a fused kernel on CUDA, on MPS and, with a
-  ``torchref-kernels`` release that has it, on the CPU. Elsewhere
+  On float32 it runs a fused kernel on CUDA, on MPS and, with
+  ``torchref-kernels``, on the CPU. Elsewhere
   ``TORCHREF_COMPILE_TARGETS=1`` compiles the quadrature with ``torch.compile``;
   the first backward compile takes minutes, so this pays only on large datasets
   or long and repeated runs in one process. Pointing ``TORCHINDUCTOR_CACHE_DIR``
