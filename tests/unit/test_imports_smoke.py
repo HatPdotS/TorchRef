@@ -133,3 +133,32 @@ def test_import_survives_a_broken_triton_install(tmp_path):
         f"{proc.stderr[-2000:]}"
     )
     assert "ok" in proc.stdout
+
+
+@pytest.mark.unit
+def test_import_needs_no_torchscript():
+    """The model, topology and density modules import when ``torch.jit.script`` does not
+    exist, as in torch 2.16.
+
+    Run in a subprocess: the attribute has to be gone before ``torchref`` is loaded.
+    """
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo = str(Path(torchref.__file__).resolve().parents[1])
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import torch\n"
+            "if hasattr(torch.jit, 'script'):\n"
+            "    del torch.jit.script\n"
+            "import torchref.model, torchref.topology.riding\n"
+            "import torchref.base.electron_density\n",
+        ],
+        capture_output=True,
+        text=True,
+        env=dict(os.environ, PYTHONPATH=repo),
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]

@@ -5,6 +5,7 @@ Changelog
 Unreleased
 ----------
 
+- ``Scaler`` accepts a ``MixedModel``: each member gets its own bulk solvent, and they are combined at the mixture's current fractions on every evaluation, so the solvent follows a fraction refinement and contributes to its gradient
 - New ``ModelFT.solvate(data)`` adds water oxygens picked from the model's sigma_A-weighted mFo-DFc map, in place, and ``ModelFT.pick_waters(data)`` returns the sites without adding them; both maps leave out the free reflections. The picker itself (``torchref.model.picking.pick_waters``, thresholds in ``WaterPickingRules``) takes the two maps
 - New ``Model.add_atoms`` and ``Model.remove_atoms`` change a model's atom set in place: the model and its context stay, values and refinable sets carry over, the hydrogen policy applies to added atoms, and restraints rebuild on next access; a refinement that holds the model carries on without a reset. Underneath, ``Topology.with_atoms`` / ``without_atoms`` and ``ModelContext.replace_atoms``
 - State built over a model's atoms is keyed on the atom set (``torchref.utils.IdentityKey`` over ``ctx.topology``) rather than cleared by hand: the model's per-atom buffers, the ADP locality and SIMU pair lists, the coordinate-similarity atom map, the bulk-solvent mask and an ``AmberTarget``'s OpenMM system rebuild by themselves after an atom-set change.
@@ -15,6 +16,7 @@ Unreleased
 - Fixed float32 accuracy loss in the fast rotation function's spherical Bessel table near the zeros of ``j_0``: it normalises on ``j_0`` or ``j_1``, whichever is larger
 - Fixed ``fast_translation_function`` failing when the candidate's ``h_R`` is not on the default device
 - Faster VDW pair-list builds for models with many alternates or with atoms spread over the cell: the search skips symmetry images out of reach of the model and pairs between different altlocs
+- ``torchref.model`` and the voxel-list density splat no longer need ``torch.jit.script``, which torch 2.16 removed
 
 
 Version 0.8.1

@@ -7,7 +7,7 @@ replacement, precomputed factors, a custom model).
 """
 
 import logging
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Dict, Iterable, Optional
 
 import torch
 import torch.nn as nn
@@ -15,6 +15,7 @@ import torch.nn as nn
 from torchref._logging import TRACE, enabled, get_logger
 from torchref.base.targets.adp import U_to_matrix
 from torchref.scaling.basis import chebyshev_design
+from torchref.scaling.solvent import SolventModel
 from torchref.base.metrics import (
     binwise_scale,
     nll_xray_mean,
@@ -28,7 +29,7 @@ from torchref.utils.device_resolution import resolve_device
 
 if TYPE_CHECKING:
     from torchref.io import ReflectionData
-    from torchref.scaling.solvent import SolventModel
+    from torchref.model import ModelFT
 
 log = get_logger(__name__)
 
@@ -127,6 +128,10 @@ class ScalerBase(DeviceMixin, DebugMixin, nn.Module):
         self.device = resolve_device(data, device=device)
         self.nbins = nbins
         self.n_iso_coeff = n_iso_coeff
+        # One solvent model and one cached raw F_sol per member of a mixture. A single
+        # model has neither: it uses ``solvent`` and ``_f_sol_raw``.
+        self._component_solvent_models: Optional[nn.ModuleList] = None
+        self._f_sol_raw_components: Dict[int, torch.Tensor] = {}
 
         # Empty shell: configuration only, until set_data() and initialize().
         if data is None:
@@ -206,7 +211,7 @@ class ScalerBase(DeviceMixin, DebugMixin, nn.Module):
             self.register_buffer(
                 "_iso_design", self._build_iso_design(), persistent=False
             )
-        self._f_sol_raw = None
+        self._drop_solvent_cache()
         if self.bins is None and data.hkl is not None:
             bins, self.nbins = self._data.get_bins(self.nbins)
             self.register_buffer("bins", bins)
@@ -300,8 +305,8 @@ class ScalerBase(DeviceMixin, DebugMixin, nn.Module):
         """
         Attach a pre-configured :class:`~torchref.scaling.solvent.SolventModel`.
 
-        Invalidates the ``F_sol`` cache. The solvent model must be built externally (it
-        needs a ``Model``).
+        Invalidates the ``F_sol`` cache and replaces the per-member solvents of a
+        mixture. The solvent model must be built externally (it needs a ``Model``).
 
         Parameters
         ----------
@@ -309,7 +314,84 @@ class ScalerBase(DeviceMixin, DebugMixin, nn.Module):
             Solvent model that can compute solvent structure factors.
         """
         self.solvent = solvent_model
-        self._f_sol_raw = None  # Invalidate cached raw solvent SFs
+        self._component_solvent_models = None
+        self._drop_solvent_cache()
+
+    def _drop_solvent_cache(self) -> None:
+        """Forget the cached raw ``F_sol`` of the solvent and of every member."""
+        self._f_sol_raw = None
+        self._f_sol_raw_components = {}
+
+    def _setup_component_solvents(self, models: Iterable["ModelFT"]) -> None:
+        """Build one solvent model, mask included, per member of a mixture.
+
+        The first also becomes ``self.solvent`` and owns the shared scale and falloff;
+        the rest contribute only their mask, so their parameters are frozen.
+
+        Parameters
+        ----------
+        models : iterable of ModelFT
+            The members, in the order of the fractions that will weight them.
+        """
+        self._component_solvent_models = nn.ModuleList()
+        for i, model in enumerate(models):
+            sol = SolventModel(model, device=self.device, radius=1.1, k_solvent=0.35)
+            sol.update_solvent()
+            self._component_solvent_models.append(sol)
+            if i > 0:
+                for p in sol.parameters():
+                    p.requires_grad = False
+        self.solvent = self._component_solvent_models[0]
+        self._drop_solvent_cache()
+        n_components = len(self._component_solvent_models)
+        log.info(f"Built {n_components} component solvent models.")
+
+    def _get_component_f_sol_raw(self, idx: int) -> torch.Tensor:
+        """Raw (un-damped) complex solvent SFs for component *idx*, cached."""
+        sol = self._component_solvent_models[idx]
+        if idx not in self._f_sol_raw_components or not sol.mask_is_current():
+            self._f_sol_raw_components[idx] = sol.get_rec_solvent(self.hkl)
+        return self._f_sol_raw_components[idx]
+
+    def get_mixed_solvent_raw(self, fractions: torch.Tensor) -> torch.Tensor:
+        """
+        Compute fraction-weighted raw solvent SFs.
+
+        ``f_sol_mixed = sum_i(w_i * f_sol_raw_i)``. Only the members' terms are cached,
+        so the result follows ``fractions`` and carries their gradient.
+
+        Parameters
+        ----------
+        fractions : torch.Tensor
+            Population fractions, shape ``(n_components,)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Mixed raw solvent structure factors (complex, un-damped).
+        """
+        f_sol_mixed = None
+        for i in range(len(self._component_solvent_models)):
+            f_raw = self._get_component_f_sol_raw(i)
+            contribution = fractions[i] * f_raw
+            f_sol_mixed = (
+                contribution if f_sol_mixed is None else f_sol_mixed + contribution
+            )
+        return f_sol_mixed
+
+    def _get_f_sol_raw(self) -> torch.Tensor:
+        """Raw solvent SFs :meth:`forward` applies when given no override, cached.
+
+        Recomputed when invalidated via ``_f_sol_raw = None`` (e.g. after
+        :meth:`update_solvent`), or when the model's atom set is no longer the one the
+        mask was built over.
+        """
+        if self._f_sol_raw is None or not self._solvent_is_current():
+            # The solvent mask is real density with no anomalous term, so
+            # F_sol(-h) is exactly conj(F_sol(h)) and evaluating on the
+            # canonical index already matches the canonical fcalc in forward.
+            self._f_sol_raw = self.solvent.get_rec_solvent(self.hkl)
+        return self._f_sol_raw
 
     def _solvent_is_current(self) -> bool:
         """Whether the solvent model's mask describes the model's present atom set.
@@ -323,6 +405,8 @@ class ScalerBase(DeviceMixin, DebugMixin, nn.Module):
     def update_solvent(self) -> None:
         """Rebuild the solvent mask at the current coordinates and drop the cached ``F_sol``.
 
+        A mixture has one mask per member, and all of them are rebuilt.
+
         Both halves belong to one operation. :meth:`forward` recomputes ``_f_sol_raw`` only
         when it is ``None``, so rebuilding the mask without clearing the cache leaves
         ``F_calc`` on the mask from whenever the cache was last filled -- on a macrocycle
@@ -332,8 +416,9 @@ class ScalerBase(DeviceMixin, DebugMixin, nn.Module):
         """
         if getattr(self, "solvent", None) is None:
             return
-        self.solvent.update_solvent()
-        self._f_sol_raw = None
+        for sol in self._component_solvent_models or [self.solvent]:
+            sol.update_solvent()
+        self._drop_solvent_cache()
 
     def get_scale(self) -> float:
         """``exp`` of the reflection-mean isotropic log scale, or 1.0 if unscaled.
@@ -619,16 +704,8 @@ class ScalerBase(DeviceMixin, DebugMixin, nn.Module):
         f_sol_raw_local = f_sol_override
 
         if hasattr(self, "solvent") and self.solvent is not None:
-            # Lazily cache raw solvent SFs (FFT of mask): recomputed when invalidated
-            # via _f_sol_raw = None (e.g. after update_solvent), or when the model's
-            # atom set is no longer the one the mask was built over.
             if f_sol_raw_local is None:
-                if self._f_sol_raw is None or not self._solvent_is_current():
-                    # The solvent mask is real density with no anomalous term, so
-                    # F_sol(-h) is exactly conj(F_sol(h)) and evaluating on the
-                    # canonical index already matches the canonical fcalc below.
-                    self._f_sol_raw = self.solvent.get_rec_solvent(self.hkl)
-                f_sol_raw_local = self._f_sol_raw
+                f_sol_raw_local = self._get_f_sol_raw()
 
             # Index the reflection axis, which is last for both (N,) and (B, N).
             f_sol_raw = (

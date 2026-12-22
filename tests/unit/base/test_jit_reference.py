@@ -63,6 +63,10 @@ def test_import_does_not_create_the_kernel_cache(tmp_path):
     assert proc.returncode == 0, proc.stderr[-2000:]
 
 
+@pytest.mark.skipif(
+    not hasattr(torch.jit, "script"),
+    reason="torch has no torch.jit.script (removed in 2.16): no kernel cache exists",
+)
 def test_unversioned_cache_file_is_not_loaded(tmp_path, pdb_dir):
     """A ``jit_cpu_kernel.pt`` written by another build is ignored, not executed.
 
@@ -156,6 +160,34 @@ def _first_group_xyz_grad(groups, inv_frac, frac, dims, weight):
     density = vectorized_add_to_map(c2, i2, density, x2, b2, inv_frac, frac, A2, B2, o2)
     (grad,) = torch.autograd.grad((weight * density).sum(), x1, allow_unused=True)
     return grad
+
+
+def test_splat_runs_eagerly_without_torchscript(tmp_path, monkeypatch, pdb_dir):
+    """Without ``torch.jit.script`` the CPU splat runs the same kernel eagerly: the map
+    is unchanged on 1DAW, and no cache file is written."""
+    from torchref.base.electron_density.kernels.cpu import jit_reference as J
+
+    groups, inv_frac, frac, dims = _split_1daw(
+        pdb_dir / "1DAW.pdb", torch.device("cpu")
+    )
+    coords, idx, xyz, b, A, B, occ = groups[0]
+
+    def splat(cache_dir):
+        monkeypatch.setattr(J, "_CACHE_DIR", str(cache_dir))
+        monkeypatch.setattr(J, "_jit_cpu_kernel", None)
+        density = torch.zeros(dims, dtype=frac.dtype)
+        return J.vectorized_add_to_map(
+            coords, idx, density, xyz, b, inv_frac, frac, A, B, occ
+        )
+
+    # Scripted where this torch can script.
+    default = splat(tmp_path / "default")
+    monkeypatch.delattr(torch.jit, "script", raising=False)
+    eager = splat(tmp_path / "eager")
+
+    assert float(eager.max()) > 1.0
+    torch.testing.assert_close(eager, default)
+    assert not (tmp_path / "eager").exists()
 
 
 @pytest.mark.cuda
