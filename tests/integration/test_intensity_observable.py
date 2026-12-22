@@ -32,9 +32,14 @@ def _t(refinement, mode, use_set="work"):
     )
 
 
-def test_the_row_is_selectable_and_reads_intensities(refinement):
-    """``nll_i`` comes out of the factory and its ``get_data`` returns the I columns."""
-    t = _t(refinement, "nll_i")
+INTENSITY_MODES = ["nll_i", "ml_i"]
+
+
+@pytest.mark.parametrize("mode", INTENSITY_MODES)
+def test_the_row_is_selectable_and_reads_intensities(refinement, mode):
+    """An intensity row comes out of the factory and ``get_data`` returns the I columns."""
+    t = _t(refinement, mode)
+    assert t.observable == "intensity"
     obs, calc, sigma, centric, sub = t.get_data()
     data = refinement.reflection_data
 
@@ -55,15 +60,17 @@ def test_the_intensity_model_is_the_squared_scaled_amplitude(refinement):
     torch.testing.assert_close(inten, amp**2, rtol=1e-6, atol=1e-6)
 
 
-def test_rfactors_stay_on_amplitudes(refinement):
+@pytest.mark.parametrize("mode", INTENSITY_MODES)
+def test_rfactors_stay_on_amplitudes(refinement, mode):
     """An intensity row reports the SAME R-factors as an amplitude row."""
-    r_i = _t(refinement, "nll_i").get_rfactor()
+    r_i = _t(refinement, mode).get_rfactor()
     r_a = _t(refinement, "nll").get_rfactor()
     assert r_i == pytest.approx(r_a, abs=1e-9)
 
 
-def test_the_loss_is_finite_differentiable_and_summed(refinement):
-    t = _t(refinement, "nll_i")
+@pytest.mark.parametrize("mode", INTENSITY_MODES)
+def test_the_loss_is_finite_differentiable_and_summed(refinement, mode):
+    t = _t(refinement, mode)
     loss = t.forward()
     assert torch.isfinite(loss) and loss.ndim == 0
     loss.backward()
@@ -78,11 +85,12 @@ def test_the_loss_is_finite_differentiable_and_summed(refinement):
 
 
 @pytest.mark.parametrize("use_set", ["work", "free"])
+@pytest.mark.parametrize("mode", INTENSITY_MODES)
 def test_a_reflections_residual_does_not_depend_on_the_arrays_length(
-    refinement, use_set
+    refinement, use_set, mode
 ):
     """``residuals()`` restricted to a subset must equal ``forward()`` on that subset."""
-    t = _t(refinement, "nll_i", use_set=use_set)
+    t = _t(refinement, mode, use_set=use_set)
     sub = t._subset()
     with torch.no_grad():
         fwd = t.forward()
@@ -90,17 +98,47 @@ def test_a_reflections_residual_does_not_depend_on_the_arrays_length(
     torch.testing.assert_close(summed, fwd, rtol=1e-6, atol=1e-6)
 
 
-def test_missing_intensities_raise_at_construction_not_at_forward(refinement):
+@pytest.mark.parametrize(
+    "cls_name", ["NLLIntensityXrayTarget", "MLIntensityXrayTarget"]
+)
+def test_missing_intensities_raise_at_construction_not_at_forward(refinement, cls_name):
     """LossState probes ``forward()`` at registration, so a missing column has to be
     caught in ``__init__`` or it surfaces from deep inside setup with no mention of why.
     """
     import copy
 
+    import torchref.refinement.targets.xray as xray
+
     data = copy.copy(refinement.reflection_data)
     data.I = None
-    from torchref.refinement.targets.xray import NLLIntensityXrayTarget
 
     with pytest.raises(ValueError, match="dataset carries none"):
-        NLLIntensityXrayTarget(
+        getattr(xray, cls_name)(
             data=data, model=refinement.model, scaler=refinement.scaler
         )
+
+
+def test_ml_i_is_ml_full_on_strong_reflections_and_keeps_the_negative_ones(refinement):
+    """Where ``I >> sigma_I`` an intensity error is an amplitude error, so ``ml_i``
+    and ``ml_full`` score a reflection alike up to the Jacobian ``log 2|F_obs|``.
+    That holds only if the corrected intensities, their sigmas, ``alpha * |F_calc|``
+    and ``beta_model`` all reach the kernel on one scale. Negative intensities, which
+    the amplitude row sees only through French-Wilson, are scored as measured.
+    """
+    data = refinement.reflection_data
+    with torch.no_grad():
+        r_i = _t(refinement, "ml_i").residuals()
+        r_f = _t(refinement, "ml_full").residuals()
+        F_obs, _ = data.get_corrected_data()
+        I, sigI = data.all.I, data.all.sigI
+
+    strong = I / sigI > 30
+    assert int(strong.sum()) > 1000, "vacuous: 1DAW should have strong reflections"
+    gap = (r_i - r_f - torch.log(2.0 * F_obs))[strong]
+    # A mean, not a maximum: the agreement is first order in sigma_F / F times the
+    # reflection's squared deviate, so single outliers of the model sit well above it.
+    assert gap.abs().mean().item() < 0.01
+
+    negative = I < 0
+    assert int(negative.sum()) > 100, "vacuous: 1DAW should have negative intensities"
+    assert torch.isfinite(r_i[negative]).all()

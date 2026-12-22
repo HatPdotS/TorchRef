@@ -251,7 +251,7 @@ def test_sigma_a_estimator_knobs_reach_the_estimator():
     #    (off for `ml`, on for `ml_full`), which meant the two targets were fitted with
     #    differently configured estimators -- so `ml vs ml_full` confounded the likelihood
     #    with the estimator. One estimator, one configuration, every caller.
-    for mode in ("ml", "ml_noalpha", "nll_beta", "ml_full"):
+    for mode in ("ml", "ml_noalpha", "nll_beta", "ml_full", "ml_i"):
         d = create_xray_target(mode=mode)
         assert d.sigma_a_max == SIGMA_A_MAX
         assert d.shrink == SHRINK_ENABLED, (
