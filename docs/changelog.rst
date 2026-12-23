@@ -41,6 +41,7 @@ Other fixes
 - ``fast_translation_function`` accepts a candidate that is not on the default device
 - Crystals on rhombohedral axes (``R 3:R``, ``R 3 2:R``) are read, refined and written with their own operators, not the hexagonal ones
 - PDB files with two-character chain names are read without merging chains; names the format cannot hold raise, and the command-line tools then write mmCIF
+- Ligand codes longer than three characters (``A1ABC``) are kept in mmCIF output; PDB output shortens them as gemmi does (``~BC``) and records the full code
 
 Dependencies
 ~~~~~~~~~~~~

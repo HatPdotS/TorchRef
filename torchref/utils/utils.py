@@ -7,7 +7,7 @@ Core utility containers and atom-table sanitizing, re-exported from ``torchref.u
 - :class:`TensorMasks` -- ``dict`` of boolean masks with device movement and a cached
   combined (logical-AND) mask.
 - :func:`sanitize_pdb_dataframe` -- renumber HETATM residues whose atom identifiers
-  repeat, and truncate over-long residue names, before an atom table is written.
+  repeat, before an atom table is written.
 - :func:`first_index_per_group` -- the lowest index of each distinct label; not
   re-exported, import it from this module.
 """
@@ -373,13 +373,12 @@ def _residue_blocks(pdb: pd.DataFrame) -> np.ndarray:
 
 def sanitize_pdb_dataframe(pdb: pd.DataFrame) -> pd.DataFrame:
     """
-    Prepare an atom table for writing: unique HETATM residues, 3-character names.
+    Prepare an atom table for writing: make the HETATM residues unique.
 
-    Truncates residue names to the 3 characters a PDB file holds. Then each HETATM
-    residue that repeats an atom identifier ``(chainid, resseq, icode, name, altloc)``
-    already taken by an ATOM record or an earlier residue -- typically waters all
-    numbered 0, or a ligand copied without renumbering -- gets a new ``resseq``, counting
-    up from the chain's highest. A residue is a contiguous run of rows sharing
+    Each HETATM residue that repeats an atom identifier ``(chainid, resseq, icode, name,
+    altloc)`` already taken by an ATOM record or an earlier residue -- typically waters
+    all numbered 0, or a ligand copied without renumbering -- gets a new ``resseq``,
+    counting up from the chain's highest. A residue is a contiguous run of rows sharing
     ``(chainid, resseq, icode, resname)``, split where an atom ``(name, altloc)``
     repeats, so it moves whole and a run of unnumbered waters becomes one residue per
     water. ATOM records are never renumbered, and residues kept apart by an insertion
@@ -400,16 +399,6 @@ def sanitize_pdb_dataframe(pdb: pd.DataFrame) -> pd.DataFrame:
 
     log.debug("Sanitizing PDB DataFrame...")
     log.debug(f"  Initial atoms: {len(pdb)}")
-
-    long_resnames = pdb["resname"].str.len() > 3
-    if long_resnames.any():
-        n_long = long_resnames.sum()
-        if enabled(log, logging.INFO):
-            unique_long = pdb.loc[long_resnames, "resname"].unique()
-            log.info(
-                f"  Truncating {n_long} atoms with resname > 3 chars: {unique_long[:5]}"
-            )
-        pdb.loc[long_resnames, "resname"] = pdb.loc[long_resnames, "resname"].str[:3]
 
     het = (pdb["ATOM"].astype(str).str.strip() == "HETATM").to_numpy()
     residue = _residue_blocks(pdb)

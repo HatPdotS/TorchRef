@@ -12,6 +12,7 @@ not in columns, so a DataFrame rebuilt from scratch loses them and
 """
 
 import re
+from itertools import chain, product
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -177,6 +178,26 @@ def _require_elements(atoms: pd.DataFrame, source, field: str) -> None:
         )
 
 
+def _full_resnames(filepath: str) -> dict:
+    """``{"~BC": "A1ABC"}``: the residue names a PDB file holds in shortened form.
+
+    A name longer than the three columns of an atom record is written as ``~`` and two
+    characters, and in full in columns 72-79 of its HETNAM record. gemmi, Refmac and
+    :func:`write` do this. Only names with the ``~`` are read back, since older files
+    keep an entry ID in those columns.
+    """
+    names = {}
+    with open(filepath, "r") as f:
+        for line in f:
+            if line.startswith(("ATOM", "HETATM", "MODEL")):
+                break
+            if line.startswith("HETNAM") and line[11:12] == "~":
+                full = line[71:80].strip()
+                if full:
+                    names[line[11:14].strip()] = full
+    return names
+
+
 def _model_numbers(filepath: str, skipheader: int, skipfooter: int) -> dict:
     """MODEL number of each atom and ANISOU record that load_as_dataframe reads.
 
@@ -213,7 +234,8 @@ def load_as_dataframe(
     Parses ATOM, HETATM and ANISOU records by fixed column positions. Serials
     above 99999 and residue numbers above 9999 are read as hybrid-36; a serial
     that is neither decimal nor hybrid-36 (``*****``) becomes the atom's 1-based
-    position. The chain ID is read from columns 21-22, as gemmi reads it.
+    position. The chain ID is read from columns 21-22, as gemmi reads it, and a
+    residue name that stands for a longer one gets it back (:func:`_full_resnames`).
 
     Parameters
     ----------
@@ -388,6 +410,9 @@ def load_as_dataframe(
         sign = -1 if match and "-" in match[1] + match[3] else 1
         charges.append(sign * int(match[2]) if match else 0)
     pdb["charge"] = charges
+    full_names = _full_resnames(filepath)
+    if full_names:
+        pdb["resname"] = pdb["resname"].replace(full_names)
     _require_elements(pdb, filepath, "columns 77-78")
     pdb["element"] = pdb["element"].astype(str).str.strip().str.capitalize()
     pdb["index"] = np.arange(pdb.shape[0]).astype(int)
@@ -518,6 +543,7 @@ def extract_link_records(filepath: str) -> pd.DataFrame:
         ``resname1``, ``chainid1``, ``resseq1``, ``icode1`` (and the matching
         ``*2`` set), plus ``length`` (NaN if blank). Empty DataFrame if none.
     """
+    full_names = _full_resnames(filepath)
     rows = []
     skipped_sym = 0
     skipped_bad = 0
@@ -538,18 +564,19 @@ def extract_link_records(filepath: str) -> pd.DataFrame:
 
                 length_str = line[73:78].strip() if len(line) >= 74 else ""
                 length = float(length_str) if length_str else float("nan")
+                resname1, resname2 = line[17:20].strip(), line[47:50].strip()
 
                 rows.append(
                     {
                         "name1": line[12:16].strip(),
                         "altloc1": line[16:17].strip(),
-                        "resname1": line[17:20].strip(),
+                        "resname1": full_names.get(resname1, resname1),
                         "chainid1": line[20:22].strip(),
                         "resseq1": _hy36_decode(line[22:26], 4),
                         "icode1": line[26:27].strip(),
                         "name2": line[42:46].strip(),
                         "altloc2": line[46:47].strip(),
-                        "resname2": line[47:50].strip(),
+                        "resname2": full_names.get(resname2, resname2),
                         "chainid2": line[50:52].strip(),
                         "resseq2": _hy36_decode(line[52:56], 4),
                         "icode2": line[56:57].strip(),
@@ -672,8 +699,9 @@ def _format_atom_identity(row) -> str:
     -------
     str
         Exactly 21 characters; a serial above 99999 or a residue number above
-        9999 is written in hybrid-36. A 4-character residue name is not
-        truncated and shifts every later column.
+        9999 is written in hybrid-36. A chain ID or residue name too long for its
+        columns would shift the later ones; :func:`write` refuses the one and
+        shortens the other first.
 
     Raises
     ------
@@ -753,6 +781,51 @@ def _require_pdb_identities(df: pd.DataFrame) -> None:
             f"field cannot hold even in hybrid-36, starting with {listed}. Write "
             "mmCIF instead (cif.write_model, Model.write_cif)."
         )
+
+
+def _shorten_resnames(tables: List[pd.DataFrame]) -> Tuple[List[pd.DataFrame], list]:
+    """Give residue names longer than three characters the short names gemmi uses.
+
+    ``A1ABC`` becomes ``~BC``, or ``~00``, ``~01``, ... if that is taken, so distinct
+    residues keep distinct names. The same name is shortened alike in every table.
+    Logs a warning listing the names.
+
+    Parameters
+    ----------
+    tables : list of pandas.DataFrame
+        Atom tables of one file.
+
+    Returns
+    -------
+    tables : list of pandas.DataFrame
+        The input tables, or copies of them where names were shortened.
+    hetnam : list of str
+        HETNAM records with the full names, for :func:`_full_resnames` and gemmi.
+    """
+    names = pd.unique(pd.concat([table["resname"] for table in tables]))
+    names = [_text(name) for name in names]
+    if all(len(name) <= 3 for name in names):
+        return tables, []
+
+    short, taken = {}, set(names)
+    for full in names:
+        if len(full) > 3:
+            numbered = ("~" + "".join(pair) for pair in product(_HY36_DIGITS, repeat=2))
+            code = next(c for c in chain([f"~{full[-2:]}"], numbered) if c not in taken)
+            short[full] = code
+            taken.add(code)
+
+    listed = ", ".join(f"{full} as {code}" for full, code in short.items())
+    log.warning(
+        f"PDB residue names have three characters; writing {listed}, with the full "
+        "names in the HETNAM records. mmCIF keeps them as they are."
+    )
+    tables = [
+        table.assign(resname=[short.get(_text(n), n) for n in table["resname"]])
+        for table in tables
+    ]
+    hetnam = [f"{f'HETNAM     {code}':<71}{full}" for full, code in short.items()]
+    return tables, hetnam
 
 
 def _write_atom_records(handle, df: pd.DataFrame, anisou: bool) -> None:
@@ -838,11 +911,14 @@ def write(df: pd.DataFrame, filepath: str, metadata=None, connections=None) -> N
 
     Serials above 99999 and residue numbers above 9999 are written as
     hybrid-36. Rows that fail to format are skipped with a logged warning; the
-    remaining rows are still written. Nothing is renumbered: duplicated atom
+    remaining rows are still written. A residue name longer than three characters is
+    written in a short form, with a warning and the full name in a HETNAM record
+    (:func:`_shorten_resnames`). Nothing is renumbered: duplicated atom
     identifiers are written as they are (see
     :func:`torchref.utils.utils.sanitize_pdb_dataframe`).
     """
     _require_pdb_identities(df)
+    (df,), hetnam = _shorten_resnames([df])
     records = None
     if connections is not None:
         from torchref.io.cif import connection_records
@@ -850,9 +926,9 @@ def write(df: pd.DataFrame, filepath: str, metadata=None, connections=None) -> N
         records = connection_records(df, connections)
     with open(filepath, "w") as n:
         if metadata is not None:
-            n.write(metadata.render_pdb_header(connectivity=records))
-        elif records:
-            n.write("\n".join(records) + "\n")
+            n.write(metadata.render_pdb_header(connectivity=records, hetnam=hetnam))
+        elif hetnam or records:
+            n.write("\n".join(hetnam + (records or [])) + "\n")
 
         # Write CRYST1 record if cell info available (directly before atoms)
         try:
@@ -900,8 +976,10 @@ def write_multi_model(
         return
     for df in dataframes:
         _require_pdb_identities(df)
+    dataframes, hetnam = _shorten_resnames(dataframes)
 
     with open(filepath, "w") as f:
+        f.writelines(f"{record}\n" for record in hetnam)
         # Write CRYST1 from first model if available
         try:
             f.write(_cryst1_record(dataframes[0].attrs))

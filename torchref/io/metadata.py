@@ -606,7 +606,11 @@ class RefinementMetadata:
     #  PDB header rendering
     # ------------------------------------------------------------------ #
 
-    def render_pdb_header(self, connectivity: Optional[List[str]] = None) -> str:
+    def render_pdb_header(
+        self,
+        connectivity: Optional[List[str]] = None,
+        hetnam: Optional[List[str]] = None,
+    ) -> str:
         """Render the header as PDB records, ready to precede CRYST1.
 
         Records come out in the order the PDB format mandates -- TITLE and the
@@ -617,7 +621,9 @@ class RefinementMetadata:
         refinement field annotates the input instead: it generates no REMARK 3
         and keeps the input's, if ``from_pdb_file(supersede_refinement=False)``
         collected one. ``connectivity``, SSBOND and LINK lines, replaces the input's
-        except those to a symmetry mate, which no topology holds.
+        except those to a symmetry mate, which no topology holds. ``hetnam``, HETNAM
+        lines for residue names the writer shortened, replaces the input's own such
+        lines, whose names start with ``~``.
         """
         lines: List[str] = []
         records = dict(self.passthrough_pdb_records)
@@ -631,6 +637,10 @@ class RefinementMetadata:
             records["SSBOND"] = [
                 f"SSBOND{i:4d}{r[10:]}" for i, r in enumerate(records["SSBOND"], 1)
             ]
+
+        if hetnam is not None:
+            kept = [r for r in records.get("HETNAM", []) if r[11:12] != "~"]
+            records["HETNAM"] = kept + hetnam
 
         def _emit(*names: str) -> None:
             for name in names:
