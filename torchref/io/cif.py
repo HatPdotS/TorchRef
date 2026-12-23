@@ -21,6 +21,7 @@ from torchref.io.cif_readers import (  # noqa: F401
     ReflectionCIFReader,
     RestraintCIFReader,
 )
+from torchref.symmetry.spacegroup import spacegroup_name_for_file
 
 
 def read_model(filepath: str) -> ModelCIFReader:
@@ -382,6 +383,8 @@ def write_model(df, filepath: str, metadata=None, connections=None) -> None:
 
     cell = df.attrs.get("cell")
     spacegroup = df.attrs.get("spacegroup", "P 1")
+    if spacegroup:
+        spacegroup = spacegroup_name_for_file(str(spacegroup), cell)
     st = dataframe_to_gemmi_structure(df, cell, spacegroup)
     if connections is not None:
         add_connections(st, df, connections)
@@ -406,7 +409,7 @@ def write_model(df, filepath: str, metadata=None, connections=None) -> None:
 
         if spacegroup:
             meta_block.set_pair(
-                "_symmetry.space_group_name_H-M", gemmi.cif.quote(str(spacegroup))
+                "_symmetry.space_group_name_H-M", gemmi.cif.quote(spacegroup)
             )
 
         skip = () if connections is None else ("_struct_conn",)

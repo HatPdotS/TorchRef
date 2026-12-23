@@ -28,9 +28,11 @@ The returned ``data_dict`` conforms to the intensity-path contract of
 
 from typing import Any, Optional, Tuple, Union
 
+import gemmi
 import numpy as np
 
 from torchref._logging import get_logger
+from torchref.symmetry.spacegroup import spacegroup_name_in_cell
 
 log = get_logger(__name__)
 
@@ -60,8 +62,8 @@ class HKLReader:
             Unit cell (a, b, c, alpha, beta, gamma). If a ``Cell`` object
             is passed, ``.data`` is extracted.
         spacegroup : str | gemmi.SpaceGroup | torchref.symmetry.SpaceGroup
-            Space group. If a wrapper object is passed, its ``.hm`` or
-            ``.short_name()`` is used.
+            Space group. The setting of an object is kept; a bare rhombohedral name
+            such as ``"R 3"`` is settled by ``cell``, as in a PDB file.
         """
         log.debug(f"Reading CrystFEL hkl file: {filepath}")
 
@@ -77,11 +79,11 @@ class HKLReader:
         self.cell = cell_arr
 
         if isinstance(spacegroup, str):
-            self.spacegroup = spacegroup
-        elif hasattr(spacegroup, "hm"):  # torchref.symmetry.SpaceGroup
-            self.spacegroup = spacegroup.hm
-        elif hasattr(spacegroup, "short_name"):  # gemmi.SpaceGroup
-            self.spacegroup = spacegroup.short_name()
+            self.spacegroup = spacegroup_name_in_cell(spacegroup, cell_arr)
+        elif isinstance(spacegroup, gemmi.SpaceGroup):
+            self.spacegroup = spacegroup.xhm()
+        elif hasattr(spacegroup, "xhm"):  # torchref.symmetry.SpaceGroup
+            self.spacegroup = spacegroup.xhm
         else:
             raise ValueError(
                 f"Cannot normalize spacegroup of type {type(spacegroup)}"

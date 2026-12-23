@@ -18,6 +18,7 @@ import pandas as pd
 
 from torchref._logging import enabled, get_logger
 from torchref.io.pdb import _require_elements
+from torchref.symmetry.spacegroup import spacegroup_name_in_cell
 
 log = get_logger(__name__)
 
@@ -29,10 +30,8 @@ log = get_logger(__name__)
 #: :meth:`RestraintCIFReader._filter_by_comp`, so it never reaches a caller.
 _SOURCE_BLOCK_COLUMN = "_source_block"
 
-#: One value of a data line. As in CIF, a quote opens a string only at the start of
-#: a value and closes it only before whitespace, so ``'it's'`` reads ``it's`` and a
-#: bare ``O5'`` keeps its prime.
-_CIF_VALUE = re.compile(r"""'(.*?)'(?=\s|$)|"(.*?)"(?=\s|$)|(\S+)""")
+#: A line that opens a data block.
+_BLOCK_HEADER = re.compile(r"^\s*(data_|global_)", re.IGNORECASE | re.MULTILINE)
 
 #: Tags read as sigma(F), in order of preference, for merged and Bijvoet-pair
 #: amplitudes alike. ``F_squared_sigma`` is sigma(F^2) and is read with the
@@ -60,12 +59,25 @@ _BOND_ORDERS = {
 }
 
 
+def _text_value(raw: str) -> str:
+    """A CIF value without its quotes; a bare one, ``?`` and ``.`` included, as written.
+
+    A text field starts right after its semicolon. Most writers leave that line empty,
+    and the line break it adds is dropped.
+    """
+    if raw[0] not in "'\";":
+        return raw
+    return gemmi.cif.as_string(raw).removeprefix("\n")
+
+
 class CIFReader:
     """
     A dictionary-like reader for CIF/mmCIF files.
 
-    Loops are stored as pandas DataFrames.
-    Other data is stored in a hierarchical dictionary structure.
+    gemmi parses the text; this class arranges it. Loops are stored as pandas
+    DataFrames of strings, one column per full tag. Other data is stored in a
+    hierarchical dictionary structure, ``{category: {attribute: value}}``. Text that
+    is not legal CIF raises ``ValueError`` with the file name and line.
 
     Parameters
     ----------
@@ -132,170 +144,58 @@ class CIFReader:
         Which blocks: all merged when ``parse_all_blocks``, else the named
         ``data_block``, else only the first.
         """
-        lines = content.split("\n")
-        i = 0
-        self._current_block = None
-        target_block_found = False
+        if _BLOCK_HEADER.search(content) is None:
+            # gemmi needs a block; opened on the first line, it keeps the line numbers.
+            content = "data_ " + content
+        try:
+            try:
+                # check_level=0 allows a repeated block name: ligand dictionaries put
+                # into one file each bring a data_comp_list.
+                document = gemmi.cif.read_string(content, check_level=0)
+            except TypeError:  # older gemmi, which has no check_level and refuses it
+                document = gemmi.cif.read_string(content)
+        except (RuntimeError, ValueError) as error:
+            source = "CIF text" if self.filepath is None else str(self.filepath)
+            raise ValueError(str(error).replace("string", source, 1)) from error
 
-        # First pass: find all data blocks
-        for line in lines:
-            stripped = line.strip()
-            if stripped.startswith("data_"):
-                block_name = stripped[5:].strip()  # Remove 'data_' prefix
-                self.available_blocks.append(block_name)
+        # gemmi names a global_ block "" and a nameless data_ block " ".
+        blocks = [block for block in document if block.name]
+        names = [block.name.strip() for block in blocks]
+        self.available_blocks.extend(name for name in names if name)
 
-        # Determine parsing strategy
         if self.parse_all_blocks:
-            # Parse all blocks - don't filter by block name
-            parse_all = True
+            blocks = list(document)
+        elif self.data_block is None:
+            blocks = blocks[:1]
+            self.data_block = (names[0] or None) if names else None
+        elif self.data_block in names:
+            blocks = [blocks[names.index(self.data_block)]]
         else:
-            parse_all = False
-            if self.data_block is None and self.available_blocks:
-                # No specific block requested, use first one
-                self.data_block = self.available_blocks[0]
-
-        # Second pass: parse the target block(s)
-        while i < len(lines):
-            line = lines[i].strip()
-
-            # Skip empty lines and comments
-            if not line or line.startswith("#"):
-                i += 1
-                continue
-
-            # Check for data block
-            if line.startswith("data_"):
-                block_name = line[5:].strip()  # Remove 'data_' prefix
-                self._current_block = block_name
-
-                if parse_all:
-                    # Continue parsing - don't skip any blocks
-                    i += 1
-                    continue
-
-                # Check if this is our target block
-                if self.data_block and block_name == self.data_block:
-                    target_block_found = True
-                    i += 1
-                    continue
-                elif self.data_block and target_block_found:
-                    # We've finished reading our target block, stop parsing
-                    break
-                else:
-                    # Skip this block
-                    i += 1
-                    continue
-
-            # Only parse if we're in parse_all mode OR in the target block
-            if parse_all or (not self.data_block or target_block_found):
-                # Check for loop
-                if line.startswith("loop_"):
-                    i = self._parse_loop(lines, i + 1)
-                    continue
-
-                # Parse single key-value pairs
-                if line.startswith("_"):
-                    i = self._parse_keyvalue(lines, i)
-                    continue
-
-            i += 1
-
-        # Validate that we found the requested block (if not parsing all)
-        if not parse_all and self.data_block and not target_block_found:
             raise ValueError(
                 f"Data block '{self.data_block}' not found in CIF file.\n"
                 f"Available blocks: {self.available_blocks}"
             )
 
-    def _parse_loop(self, lines: List[str], start_idx: int) -> int:
-        """Parse one ``loop_`` into a DataFrame; returns the next line index."""
-        # Collect column names
-        columns = []
-        i = start_idx
+        for block in blocks:
+            self._current_block = block.name.strip()
+            for item in block:
+                if item.loop is not None:
+                    self._store_loop(item.loop)
+                elif item.pair is not None:
+                    key, value = item.pair
+                    if value:
+                        self._store_keyvalue(key, _text_value(value))
 
-        while i < len(lines):
-            line = lines[i].strip()
-            if not line or line.startswith("#"):
-                i += 1
-                continue
-
-            if line.startswith("_"):
-                columns.append(line)
-                i += 1
-            else:
-                break
-
-        if not columns:
-            return i
-
-        # Collect data rows
-        data_rows = []
-        current_row = []
-        in_multiline = False
-        multiline_value = []
-
-        while i < len(lines):
-            line = lines[i]
-            stripped = line.strip()
-
-            # A blank line is whitespace in CIF; only a tag, loop or block ends a loop.
-            if not in_multiline and (
-                stripped.startswith("_")
-                or stripped.startswith("loop_")
-                or stripped.startswith("data_")
-            ):
-                if current_row:
-                    data_rows.append(current_row)
-                break
-
-            # Handle multiline strings (starting with semicolon)
-            if not in_multiline and line.startswith(";"):
-                in_multiline = True
-                multiline_value = [line[1:]]  # Remove leading semicolon
-                i += 1
-                continue
-
-            if in_multiline:
-                if line.startswith(";"):
-                    # End of multiline string
-                    in_multiline = False
-                    current_row.append("\n".join(multiline_value))
-                    multiline_value = []
-
-                    # Check if row is complete
-                    if len(current_row) == len(columns):
-                        data_rows.append(current_row)
-                        current_row = []
-                else:
-                    multiline_value.append(line)
-                i += 1
-                continue
-
-            # Parse regular data line
-            if stripped and not stripped.startswith("#"):
-                tokens = self._tokenize_line(stripped)
-                for token in tokens:
-                    current_row.append(token)
-
-                    # Check if row is complete
-                    if len(current_row) == len(columns):
-                        data_rows.append(current_row)
-                        current_row = []
-
-            i += 1
-
-        # Create DataFrame
-        if data_rows:
-            df = pd.DataFrame(data_rows, columns=columns)
-
-            # Store in hierarchical dictionary based on category
-            # Extract category from first column name (e.g., _atom_site.id -> atom_site)
-            if columns:
-                category = self._extract_category(columns[0])
-                if category:
-                    self.data[category] = self._merge_category(category, df)
-
-        return i
+    def _store_loop(self, loop: gemmi.cif.Loop):
+        """Store a loop with at least one row as a DataFrame under its category."""
+        columns = list(loop.tags)
+        values = [_text_value(value) for value in loop.values]
+        category = self._extract_category(columns[0])
+        if values and category:
+            width = len(columns)
+            rows = [values[i : i + width] for i in range(0, len(values), width)]
+            df = pd.DataFrame(rows, columns=columns)
+            self.data[category] = self._merge_category(category, df)
 
     def _merge_category(self, category: str, df: pd.DataFrame) -> pd.DataFrame:
         """Combine ``df`` with anything already stored under ``category``.
@@ -319,47 +219,6 @@ class CIFReader:
         if isinstance(previous, pd.DataFrame):
             return pd.concat([previous, df], ignore_index=True)
         return df
-
-    def _parse_keyvalue(self, lines: List[str], start_idx: int) -> int:
-        """Parse one key-value pair; returns the next line index."""
-        line = lines[start_idx].strip()
-
-        # Handle multiline values
-        if start_idx + 1 < len(lines) and lines[start_idx + 1].startswith(";"):
-            key = line
-            value_lines = []
-            i = start_idx + 2
-
-            while i < len(lines):
-                if lines[i].startswith(";"):
-                    break
-                value_lines.append(lines[i])
-                i += 1
-
-            value = "\n".join(value_lines)
-            self._store_keyvalue(key, value)
-            return i + 1
-
-        # Handle single line key-value
-        parts = line.split(None, 1)
-        if len(parts) == 2:
-            key, value = parts
-            # Remove quotes if present
-            if value.startswith("'") and value.endswith("'"):
-                value = value[1:-1]
-            elif value.startswith('"') and value.endswith('"'):
-                value = value[1:-1]
-
-            self._store_keyvalue(key, value)
-
-        return start_idx + 1
-
-    def _tokenize_line(self, line: str) -> List[str]:
-        """Split a data line into values, unquoting quoted strings.
-
-        A closed quote is a value even when empty: ``''`` keeps its column.
-        """
-        return [match.group(match.lastindex) for match in _CIF_VALUE.finditer(line)]
 
     def _extract_category(self, key: str) -> str:
         """Category of a CIF key: ``'_atom_site.id'`` -> ``'atom_site'``."""
@@ -452,10 +311,18 @@ def _category_table(data: Dict[str, Any], category: str) -> pd.DataFrame:
 def _first_value(data: Dict[str, Any], tag: str) -> Any:
     """Value of ``tag`` (``_category.attribute``) in its category's first row.
 
-    None when the tag is absent; ``?`` and ``.`` are returned as written.
+    None when the tag is absent; ``?`` and ``.`` are returned as written. As CIF asks,
+    the case of the tag does not matter.
     """
-    table = _category_table(data, tag[1:].split(".", 1)[0])
-    return table[tag].iloc[0] if tag in table.columns and len(table) else None
+    tag = tag.lower()
+    category = tag[1:].split(".", 1)[0]
+    for key in data:
+        if key.lower() == category:
+            table = _category_table(data, key)
+            for column in table.columns:
+                if column.lower() == tag and len(table):
+                    return table[column].iloc[0]
+    return None
 
 
 def _cell_parameters(data: Dict[str, Any]) -> Optional[List[float]]:
@@ -463,37 +330,68 @@ def _cell_parameters(data: Dict[str, Any]) -> Optional[List[float]]:
 
     Read from :attr:`CIFReader.data`. None unless all three lengths are numbers;
     an absent angle, or one written ``.``, takes the mmCIF dictionary default of
-    90 degrees.
+    90 degrees. A standard uncertainty, ``50.0(1)``, is dropped.
     """
     lengths = [_first_value(data, f"_cell.length_{axis}") for axis in "abc"]
     angles = [
         _first_value(data, f"_cell.angle_{name}") for name in ("alpha", "beta", "gamma")
     ]
-    try:
-        return [float(length) for length in lengths] + [
-            90.0 if angle in (None, ".") else float(angle) for angle in angles
-        ]
-    except (TypeError, ValueError):
-        return None
+    angles = ["90" if angle in (None, ".") else angle for angle in angles]
+    cell = [gemmi.cif.as_number(str(value)) for value in lengths + angles]
+    return None if np.isnan(cell).any() else cell
 
 
-def _space_group(data: Dict[str, Any]) -> str:
+def _space_group(data: Dict[str, Any], source) -> str:
     """Hermann-Mauguin space group name in :attr:`CIFReader.data`.
 
     Taken from ``_symmetry.space_group_name_H-M``, else from the DDL2
-    ``_space_group.name_H-M_alt``: the first name gemmi accepts, with or without
-    its spaces, and ``"P 1"`` when there is none.
+    ``_space_group.name_H-M_alt``: the first name gemmi accepts, with or without its
+    spaces. Without one, the International Tables number stands for its standard
+    setting. The cell settles a rhombohedral name, as
+    :func:`~torchref.symmetry.spacegroup.spacegroup_name_in_cell` says.
+
+    Parameters
+    ----------
+    data : dict
+        A :attr:`CIFReader.data`.
+    source : str or path-like
+        File it was read from, for the warning.
+
+    Returns
+    -------
+    str
+        The name, and ``"P 1"`` when there is none. That, and a number in place of a
+        name, is logged as a warning.
     """
+    cell = _cell_parameters(data)
+    problems = []
     for tag in ("_symmetry.space_group_name_H-M", "_space_group.name_H-M_alt"):
         name = _first_value(data, tag)
-        if name is None:
+        if name in (None, "?", "."):
             continue
         for candidate in (name, name.replace(" ", "")):
             try:
                 gemmi.SpaceGroup(candidate)
-                return candidate
+                return spacegroup_name_in_cell(candidate, cell)
             except ValueError:
                 continue
+        problems.append(f"{name!r} is not a space group gemmi knows")
+
+    for tag in ("_symmetry.Int_Tables_number", "_space_group.IT_number"):
+        number = _first_value(data, tag)
+        if number is None or not number.isdigit():
+            continue
+        group = gemmi.find_spacegroup_by_number(int(number))
+        if group is not None:
+            name = spacegroup_name_in_cell(group.hm, cell)
+            log.warning(
+                f"{source}: the space group is given only as number {number}; reading "
+                f"it as the standard setting, {name!r}."
+            )
+            return name
+
+    problem = "; ".join(problems) or "no space group in the file"
+    log.warning(f"{source}: {problem}; assuming 'P 1'.")
     return "P 1"
 
 
@@ -567,6 +465,7 @@ class ReflectionCIFReader:
         """
         self.filepath = Path(filepath)
         self.anomalous = anomalous
+        self._space_group: Optional[str] = None
         self.cif_reader = CIFReader(filepath, data_block=data_block)
         self._validate()
         self._extract_data()
@@ -1104,8 +1003,10 @@ class ReflectionCIFReader:
         return _cell_parameters(self.cif_reader.data)
 
     def get_space_group(self) -> str:
-        """Hermann-Mauguin space group name, falling back to ``"P 1"``."""
-        return _space_group(self.cif_reader.data)
+        """Hermann-Mauguin space group name; ``"P 1"``, with a warning, if none."""
+        if self._space_group is None:
+            self._space_group = _space_group(self.cif_reader.data, self.filepath)
+        return self._space_group
 
 
 class ModelCIFReader:
@@ -1538,8 +1439,8 @@ class ModelCIFReader:
         return _cell_parameters(self.cif.data)
 
     def get_space_group(self) -> str:
-        """Hermann-Mauguin space group name, falling back to ``"P 1"``."""
-        return _space_group(self.cif.data)
+        """Hermann-Mauguin space group name; ``"P 1"``, with a warning, if none."""
+        return _space_group(self.cif.data, self.filepath)
 
 
 class RestraintCIFReader:

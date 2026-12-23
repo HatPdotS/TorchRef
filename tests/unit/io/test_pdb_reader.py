@@ -4,6 +4,7 @@ import gemmi
 import pytest
 
 from torchref.io import pdb
+from torchref.model.model import Model
 
 ATOM_RECORDS = ("ATOM", "HETATM", "ANISOU")
 
@@ -157,3 +158,86 @@ def test_charges_are_written_digit_first(pdb_dir, tmp_path):
         last = [line for line in f if line.startswith(("ATOM", "HETATM"))][-1]
     assert last[78:80] == "1-"
     assert pdb.load_as_dataframe(path)["charge"].iloc[-1] == -1
+
+
+def _rename_chains(source, tmp_path, names):
+    """Copy ``source`` with its one-character chain IDs mapped through ``names``.
+
+    A two-character ID takes columns 21-22 (and 51-52 of a LINK record), as gemmi
+    reads and writes it.
+    """
+    lines = []
+    for line in source.read_text().splitlines():
+        if line.startswith((*ATOM_RECORDS, "TER", "LINK")) and len(line) > 21:
+            line = f"{line[:20]}{names[line[21]]:>2}{line[22:]}"
+        if line.startswith("LINK"):
+            line = f"{line[:50]}{names[line[51]]:>2}{line[52:]}"
+        lines.append(line)
+    path = tmp_path / source.name
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+@pytest.mark.unit
+def test_two_character_chains_stay_apart(pdb_dir, tmp_path):
+    """AA and BA are two chains in the atoms and the LINK records, as gemmi reads them."""
+    source, names = pdb_dir / "3E98.pdb", {"A": "AA", "B": "BA"}
+    path = _rename_chains(source, tmp_path, names)
+    original, renamed = pdb.read(str(source)), pdb.read(str(path))
+
+    chains = renamed.dataframe["chainid"]
+    assert chains.tolist() == original.dataframe["chainid"].map(names).tolist()
+    assert set(chains) == {chain.name for chain in gemmi.read_structure(str(path))[0]}
+    assert len(renamed.links) > 0
+    for column in ("chainid1", "chainid2"):
+        expected = original.links[column].map(names)
+        assert renamed.links[column].tolist() == expected.tolist()
+
+
+@pytest.mark.unit
+def test_two_character_chains_round_trip(pdb_dir, tmp_path):
+    """ATOM, HETATM and ANISOU records are written as read, and a digit-only name is
+    not turned into a number."""
+    path = _rename_chains(pdb_dir / "7L84.pdb", tmp_path, {"A": "01"})
+    table = pdb.load_as_dataframe(str(path))
+    assert set(table["chainid"]) == {"01"}
+    assert table["anisou_flag"].sum() == 1209
+
+    out = tmp_path / "out.pdb"
+    pdb.write(table, str(out))
+
+    def identities(file):
+        lines = file.read_text().splitlines()
+        return [line[:27] for line in lines if line.startswith(ATOM_RECORDS)]
+
+    assert identities(out) == identities(path)
+
+
+@pytest.mark.unit
+def test_model_keeps_two_character_chains_and_their_bonds(pdb_dir, tmp_path):
+    names = {chain: f"{chain}A" for chain in "ABCD"}
+    path = _rename_chains(pdb_dir / "3A5V.pdb", tmp_path, names)
+    original = Model().load_pdb(str(pdb_dir / "3A5V.pdb"))
+    model = Model().load_pdb(str(path))
+    assert set(model.ctx.topology.residues.chain.tolist()) == set(names.values())
+    assert model.connections() == original.connections()
+
+    model.write_pdb(str(tmp_path / "out.pdb"))
+    written = gemmi.read_structure(str(tmp_path / "out.pdb")).connections
+    partners = [p.chain_name for c in written for p in (c.partner1, c.partner2)]
+    assert {"AA", "BA"} <= set(partners) <= set(names.values())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("writer", ["write", "write_multi_model"])
+def test_chain_names_beyond_two_characters_raise_on_write(pdb_dir, tmp_path, writer):
+    """PDB has no room for them; nothing is written, not even a header."""
+    table = pdb.load_as_dataframe(str(pdb_dir / "3E98.pdb"))
+    table["chainid"] = table["chainid"].replace({"A": "AAA", "B": "AAB"})
+    path = tmp_path / "long.pdb"
+    with pytest.raises(ValueError, match="AAA, AAB.*mmCIF"):
+        if writer == "write":
+            pdb.write(table, str(path))
+        else:
+            pdb.write_multi_model([table], str(path))
+    assert not path.exists()

@@ -322,7 +322,7 @@ def setup_ded_context(
     # Cell, spacegroup, d-spacings
     cell_t = data_dark.cell.data.to(device)
     cell_np = cell_t.cpu().numpy()
-    sg_name = data_dark.spacegroup.hm
+    sg_name = data_dark.spacegroup.xhm
 
     gemmi_cell = gemmi.UnitCell(*cell_np.tolist())
     hkl_np = hkl.cpu().numpy().astype(np.int32)

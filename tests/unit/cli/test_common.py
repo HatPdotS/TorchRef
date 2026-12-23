@@ -3,9 +3,16 @@
 import argparse
 import json
 
+import gemmi
 import pytest
 
-from torchref.cli._common import add_dual_model_args, parse_weights
+from torchref import Model
+from torchref.cli._common import (
+    add_dual_model_args,
+    parse_weights,
+    write_model_files,
+)
+from torchref.io import pdb
 
 pytestmark = pytest.mark.unit
 
@@ -45,3 +52,22 @@ def test_fraction_range_accepts(value):
     add_dual_model_args(parser, fraction_required=False)
     args = parser.parse_args([*_DUAL_INPUTS, "--fraction", str(value)])
     assert args.fraction == value
+
+
+@pytest.mark.parametrize("output_format", ["pdb", "both"])
+def test_a_model_the_pdb_format_cannot_hold_is_written_as_mmcif(
+    pdb_dir, tmp_path, caplog, output_format
+):
+    """A finished refinement is never lost to the PDB format's column limits."""
+    table = pdb.load_as_dataframe(str(pdb_dir / "3GR5.pdb"))
+    table["chainid"] = "AAA"
+    model = Model().load(
+        lambda: (table, table.attrs["cell"], table.attrs["spacegroup"])
+    )
+
+    written = write_model_files(model, tmp_path / "refined", output_format)
+
+    assert written == {"pdb": None, "cif": tmp_path / "refined.cif"}
+    assert not (tmp_path / "refined.pdb").exists()
+    assert gemmi.read_structure(str(written["cif"]))[0][0].name == "AAA"
+    assert "refined.pdb" in caplog.text and "AAA" in caplog.text

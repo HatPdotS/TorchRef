@@ -179,12 +179,12 @@ Examples:
         reader = pdb.PDBReader().read(str(input_path))
         df, cell_list, spacegroup = reader()
         df.attrs["cell"] = cell_list
-        df.attrs["spacegroup"] = spacegroup.hm if hasattr(spacegroup, "hm") else str(spacegroup)
+        df.attrs["spacegroup"] = str(spacegroup)
     elif input_suffix in (".cif", ".mmcif"):
         reader = cif.read_model(str(input_path))
         df, cell_list, spacegroup = reader()
         df.attrs["cell"] = cell_list
-        df.attrs["spacegroup"] = spacegroup.hm if hasattr(spacegroup, "hm") else str(spacegroup)
+        df.attrs["spacegroup"] = str(spacegroup)
     else:
         print(f"Error: Unsupported input format: {input_suffix}", file=sys.stderr)
         return 1

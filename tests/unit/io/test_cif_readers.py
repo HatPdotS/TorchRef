@@ -311,3 +311,164 @@ def test_atoms_without_a_type_symbol_raise(cif_dir, tmp_path):
     path = _write_edited(cif_dir / "1DAW.cif", tmp_path, unknown_elements)
     with pytest.raises(ValueError, match="no element in _atom_site.type_symbol"):
         ModelCIFReader(path)
+
+
+_NAME = "_symmetry.space_group_name_H-M"
+
+
+def _replace_name(*new):
+    """An ``edit`` that puts ``new`` in place of the space group name and number."""
+
+    def edit(lines):
+        lines = [line for line in lines if "Int_Tables_number" not in line]
+        row = next(i for i, line in enumerate(lines) if line.startswith(_NAME))
+        return lines[:row] + list(new) + lines[row + 1 :]
+
+    return edit
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "new",
+    [
+        (_NAME, "'P 65 2 2'"),
+        (_NAME, "", "# a comment", "'P 65 2 2'"),
+        (f"{_NAME} 'P 65 2 2' # a comment",),
+        (_NAME, ";P 65 2 2", ";"),
+        (f"{_NAME.lower()} 'P 65 2 2'",),
+        ("loop_", _NAME, "'P 65 2 2'"),
+        (f"{_NAME} ?", "_symmetry.Int_Tables_number 179"),
+        ("_space_group.IT_number 179",),
+    ],
+    ids=[
+        "next-line",
+        "after-a-comment",
+        "before-a-comment",
+        "text-field",
+        "lower-case",
+        "loop",
+        "number",
+        "ddl2-number",
+    ],
+)
+def test_space_group_is_read_from_any_legal_syntax(cif_dir, cif_sf_dir, tmp_path, new):
+    edit = _replace_name(*new)
+    atoms = _write_edited(cif_dir / "3GR5.cif", tmp_path, edit)
+    reflections = _write_edited(cif_sf_dir / "3GR5-sf.cif", tmp_path, edit)
+
+    assert ModelCIFReader(atoms).spacegroup == "P 65 2 2"
+    assert ReflectionCIFReader(reflections).spacegroup == "P 65 2 2"
+
+
+@pytest.mark.unit
+def test_an_international_tables_number_is_settled_by_the_cell(tmp_path):
+    """Number 155 in a rhombohedral cell is R 3 2 on rhombohedral axes."""
+    path = tmp_path / "r32.cif"
+    cell = [f"_cell.length_{x} 60" for x in "abc"]
+    cell += [f"_cell.angle_{x} 80" for x in ("alpha", "beta", "gamma")]
+    path.write_text(
+        "\n".join(["data_r", *cell, "_space_group.IT_number 155", *_ONE_ATOM])
+    )
+    assert ModelCIFReader(str(path)).spacegroup == "R 3 2:R"
+
+
+_ONE_ATOM = [
+    "loop_",
+    "_atom_site.id",
+    "_atom_site.type_symbol",
+    "_atom_site.label_atom_id",
+    "_atom_site.label_comp_id",
+    "_atom_site.Cartn_x",
+    "_atom_site.Cartn_y",
+    "_atom_site.Cartn_z",
+    "1 O O HOH 1.0 2.0 3.0",
+    "",
+]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "new, reason",
+    [
+        ((), "no space group"),
+        ((f"{_NAME} ?",), "no space group"),
+        ((f"{_NAME} 'P 9 9 9'",), "'P 9 9 9' is not a space group"),
+    ],
+    ids=["absent", "unknown", "unrecognised"],
+)
+def test_p1_is_never_assumed_silently(cif_dir, tmp_path, caplog, new, reason):
+    path = _write_edited(cif_dir / "3GR5.cif", tmp_path, _replace_name(*new))
+
+    assert ModelCIFReader(path).spacegroup == "P 1"
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "3GR5.cif" in warnings[0] and reason in warnings[0]
+
+
+@pytest.mark.unit
+def test_a_cell_with_standard_uncertainties_is_read(cif_dir, tmp_path):
+    source = cif_dir / "3GR5.cif"
+    path = _write_edited(
+        source,
+        tmp_path,
+        lambda lines: [
+            f"{line.rstrip()}(12)" if line.startswith("_cell.length") else line
+            for line in lines
+        ],
+    )
+    assert ModelCIFReader(path).cell == ModelCIFReader(str(source)).cell
+
+
+@pytest.mark.unit
+def test_values_are_read_as_gemmi_reads_them():
+    """Text fields keep their first line, comments end a value, keywords ignore case."""
+    content = "\n".join(
+        [
+            "DATA_t",
+            "_a.text",
+            ";first line",
+            "second line",
+            ";",
+            "_a.next",
+            "  'on the next line' # comment",
+            "_a.null ?",
+            "LOOP_",
+            "_b.id _b.value",
+            "1 'a # b' # comment",
+            "2",
+            ";text",
+            ";",
+        ]
+    )
+    reader = CIFReader.from_string(content)
+    assert reader.available_blocks == ["t"]
+    assert reader["a"] == {
+        "text": "first line\nsecond line",
+        "next": "on the next line",
+        "null": "?",
+    }
+    assert reader["b"].columns.tolist() == ["_b.id", "_b.value"]
+    assert reader["b"].values.tolist() == [["1", "a # b"], ["2", "text"]]
+
+
+@pytest.mark.unit
+def test_a_malformed_file_is_refused_by_name_and_line(tmp_path):
+    path = tmp_path / "broken.cif"
+    path.write_text("data_x\nloop_\n_a.id\n_a.value\n1 2 3\n")
+    with pytest.raises(ValueError, match="broken.cif:2.*[Ww]rong number of values"):
+        CIFReader(str(path))
+
+
+@pytest.mark.unit
+def test_blocks_of_the_same_name_are_merged():
+    """As in two ligand dictionaries put into one file, each with its comp_list."""
+    block = "data_comp_list\nloop_\n_chem_comp.id\n_chem_comp.name\n{} x\n"
+    content = block.format("AAA") + block.format("BBB")
+    comps = CIFReader.from_string(content, parse_all_blocks=True)["chem_comp"]
+    assert comps["_chem_comp.id"].tolist() == ["AAA", "BBB"]
+
+
+@pytest.mark.unit
+def test_text_without_a_block_header_is_read():
+    assert CIFReader.from_string("_a.b 1\n").data == {"a": {"b": "1"}}
+    assert CIFReader.from_string("").data == {}

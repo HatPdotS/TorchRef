@@ -78,7 +78,9 @@ and a ``refinement_history.json`` log.
   it, ``--keep-free-set`` keeps an input free set that splits twin mates. See
   :doc:`twinning`
 * ``--dmin`` resolution cutoff
-* ``--output-format`` ``pdb`` / ``cif`` / ``both`` (default both)
+* ``--output-format`` ``pdb`` / ``cif`` / ``both`` (default both). A model the PDB
+  format cannot hold, e.g. one with chain names longer than two characters, is written
+  as mmCIF instead, with a warning
 * ``--device`` ``auto`` (default) / ``cpu`` / ``cuda``. ``auto`` picks CUDA only
   when a visible GPU passes the capability and VRAM checks
 * ``-v`` ``0`` quiet / ``1`` normal / ``2`` detailed / ``3`` trace; ``-q`` is ``-v 0``.

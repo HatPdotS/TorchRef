@@ -185,7 +185,7 @@ class MTZReader:
         )
         hkl = self.mtz_data.reset_index()[["H", "K", "L"]].to_numpy().astype(np.int32)
         self.data["HKL"] = hkl
-        self.spacegroup = self.mtz_data.spacegroup.hm
+        self.spacegroup = self.mtz_data.spacegroup.xhm()
 
         self._extract_amplitudes_and_intensities()
         self._extract_rfree_flags()
@@ -359,7 +359,7 @@ class MTZReader:
         cell : np.ndarray
             Unit cell parameters [a, b, c, alpha, beta, gamma].
         spacegroup : str
-            Space group as an H-M symbol string (e.g. ``"P 21 21 21"``).
+            Space group as an extended H-M symbol (e.g. ``"P 21 21 21"``, ``"R 3:R"``).
         """
         if self.data is None:
             raise ValueError("No data loaded. Call read() first.")

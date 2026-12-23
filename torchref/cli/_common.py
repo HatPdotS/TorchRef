@@ -1009,6 +1009,44 @@ def register_timing():
 # ---------------------------------------------------------------------------
 
 
+def write_model_files(model, stem, output_format, metadata=None) -> dict:
+    """Write ``model`` to ``<stem>.pdb`` and/or ``<stem>.cif``.
+
+    A model the PDB format cannot hold (``ValueError`` from ``write_pdb``, e.g. a
+    chain name longer than two characters) is written as mmCIF, whatever was asked
+    for, with a warning: the refinement behind it is done and must not be lost.
+
+    Parameters
+    ----------
+    model : Model
+        Model to write.
+    stem : Path
+        Output path without its suffix.
+    output_format : {"pdb", "cif", "both"}
+        Requested format(s).
+    metadata : RefinementMetadata, optional
+        Header; none is written when None.
+
+    Returns
+    -------
+    dict
+        ``"pdb"`` and ``"cif"`` mapped to the path written, or None.
+    """
+    written = {"pdb": None, "cif": None}
+    if output_format in ("pdb", "both"):
+        path = stem.with_name(stem.name + ".pdb")
+        try:
+            model.write_pdb(str(path), metadata=metadata)
+            written["pdb"] = path
+        except ValueError as error:
+            log.warning(f"{path.name} not written: {error}")
+            output_format = "cif"
+    if output_format in ("cif", "both"):
+        written["cif"] = stem.with_name(stem.name + ".cif")
+        model.write_cif(str(written["cif"]), metadata=metadata)
+    return written
+
+
 def write_refinement_outputs(
     refinement,
     outdir: Path,
@@ -1077,24 +1115,15 @@ def write_refinement_outputs(
         if optimizer_parts:
             metadata.optimizer = ", ".join(optimizer_parts)
 
-    outputs = {"pdb": None, "cif": None}
-
-    if output_format in ("pdb", "both"):
-        output_pdb = outdir / "refined.pdb"
-        # The model's writer, not refinement.write_out_pdb: that one collects a
-        # header when given None, and None here is --no-header.
-        refinement.model.write_pdb(str(output_pdb), metadata=metadata)
-        outputs["pdb"] = output_pdb
-        if getattr(args, "verbose", 1) > 0:
-            print(f"  Refined structure (PDB): {output_pdb}")
-            sys.stdout.flush()
-
-    if output_format in ("cif", "both"):
-        output_cif = outdir / "refined.cif"
-        refinement.model.write_cif(str(output_cif), metadata=metadata)
-        outputs["cif"] = output_cif
-        if getattr(args, "verbose", 1) > 0:
-            print(f"  Refined structure (mmCIF): {output_cif}")
-            sys.stdout.flush()
+    # The model's writers, not refinement.write_out_pdb: that one collects a header
+    # when given None, and None here is --no-header.
+    outputs = write_model_files(
+        refinement.model, outdir / "refined", output_format, metadata
+    )
+    if getattr(args, "verbose", 1) > 0:
+        for label, path in (("PDB", outputs["pdb"]), ("mmCIF", outputs["cif"])):
+            if path is not None:
+                print(f"  Refined structure ({label}): {path}")
+        sys.stdout.flush()
 
     return outputs

@@ -105,6 +105,60 @@ def _normalize_spacegroup(spacegroup: SpaceGroupLike) -> gemmi.SpaceGroup:
     )
 
 
+def spacegroup_name_in_cell(name: str, cell) -> str:
+    """Add the ``:R`` setting to a rhombohedral name whose cell has rhombohedral axes.
+
+    ``R 3`` names a setting on hexagonal and one on rhombohedral axes. PDB and mmCIF
+    files give either without an extension and leave the cell to tell them apart; a
+    bare name on its own means the hexagonal one. This is gemmi's rule: rhombohedral
+    axes have equal angles, hexagonal ones alpha 90 and gamma 120 degrees.
+
+    Parameters
+    ----------
+    name : str
+        Hermann-Mauguin symbol as read from a file.
+    cell : sequence of float or None
+        ``[a, b, c, alpha, beta, gamma]`` in Å and degrees.
+
+    Returns
+    -------
+    str
+        ``R 3:R`` and the like, or ``name`` itself for any other lattice or cell, a
+        name that already carries an extension, or one gemmi does not know.
+    """
+    if cell is None or ":" in name:
+        return name
+    group = gemmi.find_spacegroup_by_name(name, float(cell[3]), float(cell[5]))
+    return group.xhm() if group is not None and group.ext == "R" else name
+
+
+def spacegroup_name_for_file(name: str, cell) -> str:
+    """Drop the setting from ``name`` where a file that gives the cell implies it.
+
+    The inverse of :func:`spacegroup_name_in_cell`, for PDB and mmCIF output: both
+    settings of a rhombohedral group are written ``R 3``, and a second origin choice
+    keeps its ``:2``, which nothing else in the file records.
+
+    Parameters
+    ----------
+    name : str
+        Hermann-Mauguin symbol, with or without an extension.
+    cell : sequence of float or None
+        The cell written beside it, ``[a, b, c, alpha, beta, gamma]`` in Å and degrees.
+
+    Returns
+    -------
+    str
+        A name :func:`spacegroup_name_in_cell` reads back as the same group. A name
+        without an extension is returned unchanged.
+    """
+    group = gemmi.find_spacegroup_by_name(name) if ":" in name else None
+    if group is None:
+        return name
+    read_back = gemmi.SpaceGroup(spacegroup_name_in_cell(group.hm, cell))
+    return group.hm if read_back.xhm() == group.xhm() else group.xhm()
+
+
 def _operations_as_tensors(
     sg: gemmi.SpaceGroup,
     dtype: torch.dtype,
@@ -218,7 +272,11 @@ class SpaceGroup(Symmetry):
 
     @property
     def hm(self) -> str:
-        """Hermann-Mauguin notation with spaces, e.g. ``'P 21'``."""
+        """Hermann-Mauguin notation with spaces, e.g. ``'P 21'``.
+
+        Without the setting: both ``R 3:H`` and ``R 3:R`` give ``'R 3'``, which reads
+        back as ``R 3:H``. Pass a group on by :attr:`xhm`.
+        """
         return self._sg_hm
 
     @property

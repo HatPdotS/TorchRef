@@ -61,6 +61,7 @@ from torchref.cli._common import (
     twin_law_argv,
     validate_cif_files,
     validate_files,
+    write_model_files,
 )
 
 if TYPE_CHECKING:
@@ -1066,7 +1067,7 @@ def write_results_mtz(
     df = rs.DataSet(
         {name: values for name, (values, _) in columns.items()},
         cell=data_dark.cell.data.cpu().tolist(),
-        spacegroup=data_dark.spacegroup.hm,
+        spacegroup=data_dark.spacegroup.gemmi,
     )
     # Carry MTZ types with the values; infer_mtz_dtypes also checks the
     # result using the canonical writer's rules.
@@ -1536,8 +1537,6 @@ Examples:
     # --- Save outputs ---
     prefix = f"fractions_{round(fractions[0] * 100)}_{round(fractions[1] * 100)}"
 
-    dark_pdb_out = str(outdir / f"{prefix}_dark.pdb")
-    light_pdb_out = str(outdir / f"{prefix}_light.pdb")
     diff_mtz_out = str(outdir / f"{prefix}_difference_data.mtz")
     summary_path = str(outdir / f"{prefix}_summary.json")
 
@@ -1579,7 +1578,7 @@ Examples:
             if model.cell is not None:
                 meta.cell = [float(x) for x in model.cell.data.tolist()]
             if model.spacegroup is not None:
-                meta.spacegroup = model.spacegroup.hm
+                meta.spacegroup = model.spacegroup.xhm
 
             apply_metadata_args(meta, args)
             return meta
@@ -1587,14 +1586,17 @@ Examples:
         dark_meta = _build_metadata(model_dark, data_dark, r_work_d, r_free_d)
         light_meta = _build_metadata(model_light, data_light, r_work_l, r_free_l)
 
-    if output_format in ("pdb", "both"):
-        model_dark.write_pdb(dark_pdb_out, metadata=dark_meta)
-        model_light.write_pdb(light_pdb_out, metadata=light_meta)
-    if output_format in ("cif", "both"):
-        dark_cif_out = str(outdir / f"{prefix}_dark.cif")
-        light_cif_out = str(outdir / f"{prefix}_light.cif")
-        model_dark.write_cif(dark_cif_out, metadata=dark_meta)
-        model_light.write_cif(light_cif_out, metadata=light_meta)
+    model_files = {}
+    for state, model, meta in (
+        ("dark", model_dark, dark_meta),
+        ("light", model_light, light_meta),
+    ):
+        written = write_model_files(
+            model, outdir / f"{prefix}_{state}", output_format, meta
+        )
+        for suffix, path in written.items():
+            if path is not None:
+                model_files[f"{state}_{suffix}"] = str(path)
 
     # --- Write merged deposition CIF (if no altlocs) ---
     merged_cif_out = str(outdir / f"{prefix}_merged.cif")
@@ -1625,7 +1627,7 @@ Examples:
         merged_df["serial"] = range(1, len(merged_df) + 1)
         merged_df.attrs["cell"] = model_dark.cell.data.tolist()
         merged_df.attrs["spacegroup"] = (
-            model_dark.spacegroup.hm if model_dark.spacegroup else "P 1"
+            model_dark.spacegroup.xhm if model_dark.spacegroup else "P 1"
         )
 
         merged_meta = RefinementMetadata(
@@ -1755,8 +1757,7 @@ Examples:
             **map_diagnostics,
         },
         "output_files": {
-            "dark_pdb": dark_pdb_out,
-            "light_pdb": light_pdb_out,
+            **model_files,
             "dark_sf_mtz": dark_sf_mtz,
             "dark_sf_cif": dark_sf_cif,
             "light_sf_mtz": light_sf_mtz,
@@ -1772,8 +1773,8 @@ Examples:
 
     if args.verbose > 0:
         print("Output files:")
-        print(f"  - {dark_pdb_out}")
-        print(f"  - {light_pdb_out}")
+        for path in model_files.values():
+            print(f"  - {path}")
         if merged_cif_out:
             print(f"  - {merged_cif_out}")
         print(f"  - {dark_sf_mtz} / {dark_sf_cif}")

@@ -23,6 +23,7 @@ import pandas as pd
 
 from torchref._logging import get_logger
 from torchref.io.ihm_mapping import IHMEnsembleMapping, IHMModelGroupInfo, IHMStateInfo
+from torchref.symmetry.spacegroup import spacegroup_name_for_file
 
 if TYPE_CHECKING:
     import torch
@@ -219,7 +220,7 @@ class IHMReader:
 
         # The CIF readers' rule, from the first block with a cell. It reads tables
         # as CIFReader stores them: first-row values unquoted, "?" and "." as written.
-        cell = spacegroup = None
+        cell, data = None, {}
         for block in gemmi.cif.read(str(self.filepath)):
             data = {
                 category: {
@@ -231,9 +232,10 @@ class IHMReader:
                 }
                 for category in ("cell", "symmetry", "space_group")
             }
-            cell, spacegroup = _cell_parameters(data), _space_group(data)
+            cell = _cell_parameters(data)
             if cell is not None:
                 break
+        spacegroup = _space_group(data, self.filepath)
 
         mapping = IHMEnsembleMapping(
             states=states,
@@ -680,7 +682,7 @@ class IHMWriter:
             if hasattr(model0, "cell") and model0.cell is not None:
                 cell = model0.cell.tolist()
             if hasattr(model0, "spacegroup") and model0.spacegroup is not None:
-                spacegroup = model0.spacegroup.hm
+                spacegroup = model0.spacegroup.xhm
 
         return IHMEnsembleMapping(
             states=states,
@@ -878,7 +880,7 @@ class IHMWriter:
             block.set_pair("_cell.angle_gamma", f"{gamma:.4f}")
 
         if mapping.spacegroup:
-            sg_val = mapping.spacegroup
+            sg_val = spacegroup_name_for_file(mapping.spacegroup, mapping.cell)
             if " " in sg_val and not sg_val.startswith("'"):
                 sg_val = f"'{sg_val}'"
             block.set_pair("_symmetry.space_group_name_H-M", sg_val)
@@ -1049,7 +1051,7 @@ class IHMWriter:
                 block.set_pair("_cell.angle_gamma", f"{gamma:.4f}")
 
             if mapping.spacegroup:
-                sg_val = mapping.spacegroup
+                sg_val = spacegroup_name_for_file(mapping.spacegroup, mapping.cell)
                 if " " in sg_val and not sg_val.startswith("'"):
                     sg_val = f"'{sg_val}'"
                 block.set_pair("_symmetry.space_group_name_H-M", sg_val)

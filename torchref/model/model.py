@@ -759,7 +759,7 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
             # cell writes as 143.11 rather than 143.110001.
             cell = self.cell.data.detach().cpu().numpy()
             table.attrs["cell"] = [float(str(v)) for v in cell]
-        table.attrs["spacegroup"] = self.spacegroup.hm if self.spacegroup else "P 1"
+        table.attrs["spacegroup"] = self.spacegroup.xhm if self.spacegroup else "P 1"
         if self.ctx.z_value is not None:
             table.attrs["z"] = self.ctx.z_value
         return table
@@ -962,7 +962,7 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
             Metadata to render as PDB header (REMARK 3, TITLE, etc.).
         """
         table = sanitize_pdb_dataframe(self.to_dataframe())
-        table.attrs["spacegroup"] = self.spacegroup.hm if self.spacegroup else "P 1"
+        table.attrs["spacegroup"] = self.spacegroup.xhm if self.spacegroup else "P 1"
         pdb.write(table, filename, metadata=metadata, connections=self.connections())
 
     def write_cif(self, filename, metadata=None):
@@ -979,7 +979,7 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
             Metadata to include (refinement statistics, title, etc.).
         """
         table = sanitize_pdb_dataframe(self.to_dataframe())
-        table.attrs["spacegroup"] = self.spacegroup.hm if self.spacegroup else "P 1"
+        table.attrs["spacegroup"] = self.spacegroup.xhm if self.spacegroup else "P 1"
         cif.write_model(
             table, filename, metadata=metadata, connections=self.connections()
         )
