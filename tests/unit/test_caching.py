@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 
 import torchref.config as cfg
-from torchref.utils import CachedForwardMixin, no_caching
+from torchref.utils import CachedForwardMixin, ParameterFingerprint, no_caching
 
 
 class _CountingModule(CachedForwardMixin, nn.Module):
@@ -165,6 +165,51 @@ def test_a_view_of_the_cached_input_is_a_different_input():
     first = model(hkl)
 
     assert model(hkl.view(50, 3)) is not first
+
+
+def test_relaying_out_the_cached_input_in_place_recomputes():
+    """Assigning a strided view to ``.data`` keeps the object, address and version."""
+    cfg.caching.value = True
+    model = _RowSum()
+    hkl = torch.randint(0, 9, (50, 3), dtype=torch.int32)
+    model(hkl)
+    hkl.data = hkl.data[::2]
+
+    torch.testing.assert_close(model(hkl), hkl.sum(dim=1))
+
+
+# ---------------------------------------------------------------------------
+# ParameterFingerprint
+# ---------------------------------------------------------------------------
+
+_BASE = torch.arange(24, dtype=torch.int32).reshape(8, 3)
+_COMPLEX = torch.tensor([1.0 + 2.0j, 3.0 - 4.0j])
+
+
+@pytest.mark.parametrize(
+    "a, b",
+    [
+        pytest.param(_BASE[:4], _BASE[::2], id="stride"),
+        pytest.param(_BASE[:4], _BASE[4:], id="offset"),
+        pytest.param(_BASE, _BASE.reshape(4, 6), id="shape"),
+        pytest.param(_BASE, _BASE.view(torch.float32), id="dtype"),
+        pytest.param(_COMPLEX, _COMPLEX.conj(), id="lazy_conjugate"),
+        pytest.param(_COMPLEX.imag, _COMPLEX.conj().imag, id="lazy_negative"),
+    ],
+)
+def test_fingerprint_separates_views_of_one_storage(a, b):
+    """Each pair shares storage and element count but holds different values."""
+    assert a.numel() == b.numel()
+    assert not ParameterFingerprint([a]).matches([b])
+    assert not ParameterFingerprint([b]).matches([a])
+
+
+def test_fingerprint_matches_an_equal_view_and_tracks_in_place_edits():
+    base = _BASE.clone()
+    fingerprint = ParameterFingerprint([base[::2]])
+    assert fingerprint.matches([base[::2]])
+    base += 1
+    assert not fingerprint.matches([base[::2]])
 
 
 # ---------------------------------------------------------------------------

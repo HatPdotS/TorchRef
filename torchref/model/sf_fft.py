@@ -68,8 +68,10 @@ class SfFFT(DeviceMovementMixin, nn.Module):
         Computation device. Defaults to the cell's device when the context has one,
         else the configured default device.
     use_late_symmetry : bool, optional
-        Apply symmetry in reciprocal space after the FFT when the grid permits
-        exact indexing (default); otherwise symmetrise the density map first.
+        Apply symmetry to the structure factors after the FFT (default), which is exact
+        on any grid. False symmetrises the density map first, which interpolates --
+        errors of several percent -- on a grid that is not
+        :attr:`late_symmetry_compatible`.
 
     Attributes
     ----------
@@ -114,7 +116,6 @@ class SfFFT(DeviceMovementMixin, nn.Module):
         # context on restore rather than read back from a checkpoint.
         self.register_buffer("_gridsize", None, persistent=False)
         self.register_buffer("_voxel_size", None, persistent=False)
-        self._late_symmetry_compatible: Optional[bool] = None
         self._alias_kappa: Optional[float] = None
         self._grid_key = None
 
@@ -213,7 +214,6 @@ class SfFFT(DeviceMovementMixin, nn.Module):
             # The crystal went away; drop the grid derived from the old one.
             self._gridsize = None
             self._voxel_size = None
-            self._late_symmetry_compatible = None
             self._alias_kappa = None
             self._grid_key = None
             return False
@@ -255,19 +255,6 @@ class SfFFT(DeviceMovementMixin, nn.Module):
         self._voxel_size = self.fractional_matrix @ (
             1.0 / self._gridsize.to(self.dtype_float)
         )
-
-        # Every symmetry-equivalent HKL lands on an integer grid point exactly when
-        # the grid admits direct indexing, which the space group answers without
-        # building an operator.
-        self._late_symmetry_compatible = spacegroup.can_index_directly(shape)
-        if self.use_late_symmetry:
-            if self._late_symmetry_compatible:
-                log.info("SfFFT: Using late symmetry (reciprocal space)")
-            else:
-                log.info(
-                    "SfFFT: Late symmetry disabled - grid not compatible "
-                    "(falling back to early symmetry)"
-                )
 
         # The space group memoises its map operator and reciprocal extractor per
         # grid shape. They are keyed on the shape, so a same-shape rebuild keeps
@@ -328,9 +315,17 @@ class SfFFT(DeviceMovementMixin, nn.Module):
 
     @property
     def late_symmetry_compatible(self) -> Optional[bool]:
-        """Whether the current grid admits reciprocal-space symmetrisation."""
-        self.ensure_grid()
-        return self._late_symmetry_compatible
+        """Whether the grid suits the group's translations, or None without a crystal.
+
+        :meth:`~torchref.symmetry.symmetry.Symmetry.can_index_directly` of the current
+        grid. It decides whether symmetrising a *map* interpolates, so it matters to
+        :meth:`build_density_map` and with ``use_late_symmetry=False``. Structure
+        factors with late symmetry are exact either way.
+        """
+        shape = self.grid_shape
+        if shape is None:
+            return None
+        return self.ctx.spacegroup.can_index_directly(shape)
 
     def compute_optimal_gridsize(self, max_res: Optional[float] = None) -> tuple:
         """
@@ -521,6 +516,7 @@ class SfFFT(DeviceMovementMixin, nn.Module):
             ITC92 amplitudes / widths for the anisotropic atoms, ``(n_aniso, 5)``.
         apply_symmetry : bool, optional
             If True, apply crystallographic symmetry to the map. Default is True.
+            Interpolates when an explicit grid is not :attr:`late_symmetry_compatible`.
         imaginary : tuple of torch.Tensor, optional
             Atoms of the imaginary part of the density: ten tensors in the order,
             shapes and units of ``xyz_iso`` ... ``B_aniso`` above. They are splatted
@@ -682,9 +678,9 @@ class SfFFT(DeviceMovementMixin, nn.Module):
         Compute structure factors from atomic parameters (end-to-end).
 
         Builds the density map and transforms it in one call. With
-        ``use_late_symmetry`` (default) and a compatible grid, symmetry is
-        applied in reciprocal space after the FFT (faster); otherwise it is
-        applied to the density map before it.
+        ``use_late_symmetry`` (default) symmetry is applied in reciprocal space
+        after the FFT, exactly and on any grid; without it, to the density map
+        before the FFT.
 
         Parameters
         ----------
@@ -727,12 +723,10 @@ class SfFFT(DeviceMovementMixin, nn.Module):
         it are still returned, with an alias error that grows towards the grid's
         Nyquist limit, where it reaches 100%.
         """
-        # Resolve the grid first: the late-symmetry flag belongs to the grid the
-        # density is about to be built on.
         self._require_grid()
-        use_late = (
-            apply_symmetry and self.use_late_symmetry and self._late_symmetry_compatible
-        )
+        # Not conditional on the grid: R is integral, so R^T h is a grid point of the
+        # transform whatever the sampling, and the translations enter only as phases.
+        use_late = apply_symmetry and self.use_late_symmetry
 
         b_add = None
         if self.alias_kappa is not None:

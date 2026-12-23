@@ -42,10 +42,14 @@ if TYPE_CHECKING:
 # denominators instead of guessing at a float tolerance.
 _TRANSLATION_DENOMINATOR = 24
 
-# Tolerance for "this dot product is an integer" when testing a translation against a
-# reflection. Miller indices are small and translations are k/24, so the true values
-# are either integral or off by at least 1/24 -- far outside float32 noise.
+# Tolerance for equality modulo 1 in the float64 derivations below (centring vectors,
+# origin shifts, duplicate rotations).
 _PHASE_TOL = 1e-6
+
+# Tolerance for "h.t is an integer" in :meth:`Symmetry.is_absent`. Translations are
+# k/24, so h.t is integral or off by at least 1/24. In float32 it is only good to about
+# |h| * 1e-7, because 1/3 and 2/3 are inexact: past 1e-6 already at |h| ~ 15.
+_ABSENCE_TOL = 1e-2
 
 
 @dataclass(frozen=True)
@@ -462,7 +466,7 @@ class Symmetry(DeviceMixin):
             h_dot_t = torch.matmul(
                 flat.to(device=self.device, dtype=self.dtype), self.translations.T
             ).T  # (n_ops, N)
-            non_integral = (h_dot_t - torch.round(h_dot_t)).abs() > _PHASE_TOL
+            non_integral = (h_dot_t - torch.round(h_dot_t)).abs() > _ABSENCE_TOL
 
             absent = (maps_to_self & non_integral).any(dim=0)
         return absent.reshape(original_shape).to(hkl.device)

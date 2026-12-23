@@ -157,3 +157,50 @@ def test_expand_reciprocal_is_transpose_not_plain_rotation():
     assert not torch.allclose(expected_t, plain_r), (
         "P3 rotation matrices should be non-symmetric; test cannot detect the bug"
     )
+
+
+@pytest.mark.unit
+def test_is_absent_matches_gemmi_in_every_setting():
+    """Absences agree with gemmi in all tabulated settings, large indices included.
+
+    Large indices matter for the translations of 1/3 and 2/3, whose ``h.t`` carries a
+    float32 rounding error that grows with ``|h|``. Axial rows are sampled as well as
+    general ones, since screw absences occur only there.
+    """
+    import gemmi
+
+    from torchref.symmetry import SpaceGroup
+
+    rng = np.random.default_rng(0)
+    general = rng.integers(-250, 251, size=(300, 3))
+    axial = np.concatenate(
+        [np.outer(rng.integers(-250, 251, size=40), axis) for axis in np.eye(3)]
+    )
+    hkl = np.concatenate([general, axial]).astype(np.int32)
+    hkl_t = torch.tensor(hkl, dtype=get_int_dtype(), device=get_default_device())
+
+    wrong = {}
+    for sg in gemmi.spacegroup_table():
+        got = SpaceGroup(sg).is_absent(hkl_t).cpu().numpy()
+        expected = np.asarray(sg.operations().systematic_absences(hkl), dtype=bool)
+        if (got != expected).any():
+            wrong[sg.xhm()] = int((got != expected).sum())
+    assert not wrong
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("sg_name", ["H 3", "H 3 2"])
+def test_p1_expansion_keeps_every_present_reflection_when_r_centred(sg_name):
+    """No measured reflection of an R-centred crystal is lost by P1 expansion."""
+    import gemmi
+
+    from torchref.symmetry import SpaceGroup
+
+    cell = gemmi.UnitCell(110, 110, 70, 90, 90, 120)
+    present = gemmi.make_miller_array(cell, gemmi.SpaceGroup(sg_name), 2.5)
+    sg = SpaceGroup(sg_name)
+    hkl = torch.tensor(present, dtype=get_int_dtype(), device=get_default_device())
+
+    expanded, *_ = sg.expand_hkl(hkl)
+    everything, *_ = sg.expand_hkl(hkl, remove_absences=False)
+    assert torch.equal(expanded, everything)
