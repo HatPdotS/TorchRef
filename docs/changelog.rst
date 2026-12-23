@@ -39,6 +39,7 @@ Fixes that change results
 Other fixes
 ~~~~~~~~~~~
 - ``.to(torch.float32)`` and other real dtypes keep complex tensors complex: casting a ``Refinement`` or ``Scaler`` no longer corrupts the bulk-solvent term
+- Replacing the ADP mode, coordinates or R-free flags twice in a row can no longer reuse state cached for the old ones (it could give a NaN ``F_calc``)
 - ``fast_translation_function`` accepts a candidate that is not on the default device
 
 Dependencies

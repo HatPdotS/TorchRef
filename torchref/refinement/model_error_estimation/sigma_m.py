@@ -21,30 +21,13 @@ plain tensors rather than ``nn.Module`` buffers, keeping ``exp_table``
 placement.
 """
 
-from typing import Optional, Tuple
+from typing import Tuple
 
 import torch
 
 from torchref.base.direct_summation import compute_scattering_factors_batch
+from torchref.utils.caching import _TensorKey
 from torchref.utils.matmul import matmul
-
-
-def _fingerprint(*tensors: Optional[torch.Tensor]) -> tuple:
-    """Identity of the tensors the cached tables were built from.
-
-    Uses ``(data_ptr, _version)`` per tensor -- the idiom already used by
-    ``ReflectionData._subset_fingerprint`` -- plus shape/device/dtype, so an in-place
-    edit, a reallocation or a device move all invalidate.
-    """
-    out = []
-    for t in tensors:
-        if t is None:
-            out.append(None)
-        else:
-            out.append(
-                (tuple(t.shape), str(t.device), str(t.dtype), t.data_ptr(), t._version)
-            )
-    return tuple(out)
 
 
 class SigmaMEstimator:
@@ -82,7 +65,8 @@ class SigmaMEstimator:
 
     def reset(self) -> None:
         """Drop the cached tables so the next :meth:`prepare` rebuilds them."""
-        self._fp = None
+        self._data_key = None
+        self._ab_rows = None
         self.b_grid = None
         self._log_b_min = self._log_b_max = self._log_b_step = None
         self.s_sq = None
@@ -128,12 +112,23 @@ class SigmaMEstimator:
         A_iso, B_iso
             ITC92 five-Gaussian scattering parameters of the isotropic atoms, ``(n_iso, 5)``
             each. Rows are hashed to identify unique element types.
+
+        Notes
+        -----
+        The per-reflection tensors are matched by identity, the scattering parameters by
+        value, since the model gathers new ones on every call; that comparison is one
+        GPU->CPU sync per call.
         """
-        fp = _fingerprint(s_half_sq, sigma_obs, validity, A_iso, B_iso)
-        if self._fp == fp and self.ready:
+        device, dtype = s_half_sq.device, s_half_sq.dtype
+        data_key = tuple(_TensorKey(t) for t in (s_half_sq, sigma_obs, validity))
+        ab_rows = torch.cat([A_iso, B_iso], dim=-1).to(device=device, dtype=dtype)
+        if (
+            self.ready
+            and self._data_key == data_key
+            and torch.equal(self._ab_rows, ab_rows)
+        ):
             return
 
-        device, dtype = s_half_sq.device, s_half_sq.dtype
         s_half_sq = s_half_sq.to(device=device, dtype=dtype)
         s_sq = 4.0 * s_half_sq
 
@@ -159,9 +154,6 @@ class SigmaMEstimator:
         self.s_4 = s_sq * s_sq
 
         # --- element-type grid: one row per unique (A, B) ITC92 pair -----------
-        A_iso = A_iso.to(device=device, dtype=dtype)
-        B_iso = B_iso.to(device=device, dtype=dtype)
-        ab_rows = torch.cat([A_iso, B_iso], dim=-1)
         unique_rows, atom_to_element = torch.unique(
             ab_rows, dim=0, return_inverse=True
         )
@@ -194,7 +186,8 @@ class SigmaMEstimator:
         self.g_w_table = matmul(w_w, exp_table_T)
         self.g_4_table = matmul(w_4, exp_table_T)
 
-        self._fp = fp
+        self._data_key = data_key
+        self._ab_rows = ab_rows
 
     # ------------------------------------------------------------------ estimate
 

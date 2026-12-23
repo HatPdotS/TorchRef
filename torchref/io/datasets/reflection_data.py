@@ -23,6 +23,7 @@ from torchref.io import cif, mtz
 from torchref.io.datasets.base import CrystalDataset
 from torchref.io.datasets.french_wilson import french_wilson_auto
 from torchref.symmetry import Cell, SpaceGroup
+from torchref.utils.caching import _TensorKey
 from torchref.utils.debug_utils import DebugMixin
 from torchref.utils.utils import TensorMasks, first_index_per_group
 
@@ -278,7 +279,7 @@ class ReflectionData(CrystalDataset, DebugMixin):
         """
 
         def _tv(t):
-            return (t.data_ptr(), t._version) if isinstance(t, torch.Tensor) else None
+            return _TensorKey(t) if isinstance(t, torch.Tensor) else None
 
         masks = getattr(self, "masks", None)
         mask_fp = (

@@ -7,6 +7,7 @@ boolean ``validation_flags``).
 import os
 import typing
 
+import numpy as np
 import pytest
 import torch
 
@@ -128,3 +129,23 @@ def test_views_are_public_reflection_subsets(data):
         assert typing.get_type_hints(accessor)["return"] is ReflectionSubset
     for package in (torchref, torchref.io, torchref.io.datasets):
         assert "ReflectionSubset" not in package.__all__
+
+
+def test_subsets_follow_new_flags_at_the_old_address(data):
+    """Replaced R-free flags re-split the data even in the memory of the old ones.
+
+    Two tensors over one NumPy buffer share address and version counter, as when an
+    allocator reuses a freed block, but not object identity.
+    """
+    data.to("cpu")
+    valid = data.masks().numpy()
+    index = np.arange(len(data.hkl))
+    storage = (index % 20 != 0).astype(np.int32)
+    data.rfree_flags = torch.from_numpy(storage)
+    address = data.rfree_flags.data_ptr()
+    assert data.free.n == int((valid & (index % 20 == 0)).sum())
+
+    storage[:] = index % 10 != 0
+    data.rfree_flags = torch.from_numpy(storage)
+    assert data.rfree_flags.data_ptr() == address
+    assert data.free.n == int((valid & (index % 10 == 0)).sum())

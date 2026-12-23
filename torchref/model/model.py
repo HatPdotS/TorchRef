@@ -34,7 +34,7 @@ from torchref.model.parameter_wrappers import (
     PositiveMixedTensor,
 )
 from torchref.symmetry import Cell, SpaceGroup
-from torchref.utils.caching import IdentityKey
+from torchref.utils.caching import IdentityKey, _TensorKey
 from torchref.utils.debug_utils import DebugMixin
 from torchref.utils.device_mixin import DeviceMovementMixin
 from torchref.utils.utils import sanitize_pdb_dataframe
@@ -198,7 +198,7 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
     # fingerprint of their inputs means there is no invalidation to remember:
     # every mutation that could change them changes the fingerprint, including an
     # in-place edit of ``aniso_flag`` (``_version`` moves) and a whole-tensor
-    # replacement (``data_ptr`` moves).
+    # replacement (another tensor object, even at the replaced one's address).
     #
     # Eager rebuilding is what made ``copy()`` fragile. A fresh copy is
     # constructed, then has its context replaced and its buffers cloned, so
@@ -211,9 +211,9 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
         flag = self.aniso_flag
         heavy = getattr(self, "_heavy_atom_mask", None)
         fp = (
-            (flag.data_ptr(), flag._version) if flag is not None else None,
+            None if flag is None else _TensorKey(flag),
             bool(self.ctx.hydrogens_in_xray),
-            None if heavy is None else (heavy.data_ptr(), heavy._version),
+            None if heavy is None else _TensorKey(heavy),
             self.n_atoms,
         )
         cached = getattr(self, "_sf_partition_cache", None)
@@ -225,7 +225,7 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
         sf_atoms = self._sf_atom_mask()
         if sf_atoms is not None:
             # The mask is part of the key, so re-key after building it.
-            fp = (fp[0], fp[1], (sf_atoms.data_ptr(), sf_atoms._version), fp[3])
+            fp = (fp[0], fp[1], _TensorKey(sf_atoms), fp[3])
             iso_mask = iso_mask & sf_atoms
             aniso_mask = aniso_mask & sf_atoms
 
