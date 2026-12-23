@@ -1149,7 +1149,8 @@ class ReflectionData(CrystalDataset, DebugMixin):
         column_names : dict, optional
             Explicit column name mapping to override automatic detection.
             Supported keys: ``"F"``, ``"SIGF"``, ``"I"``, ``"SIGI"``.
-            Example: ``{"F": "dFo", "SIGF": "sig_dFo"}``.
+            Example: ``{"F": "dFo", "SIGF": "sig_dFo"}``. Calculated columns such
+            as ``FC`` or ``F-model`` are read only when named here.
         french_wilson : bool, optional
             Whether to derive amplitudes from intensities via French-Wilson.
             Default True. Set False to use existing French-Wilson-corrected
@@ -1169,7 +1170,8 @@ class ReflectionData(CrystalDataset, DebugMixin):
         Raises
         ------
         ValueError
-            If a column in ``column_names`` is not in the file.
+            If a column in ``column_names`` is not in the file, or if none is given
+            and the file has no column recognised as observed data.
         """
         # gemmi's readers take a str, so coerce here rather than fail deep
         # inside gemmi with an argument-type error.

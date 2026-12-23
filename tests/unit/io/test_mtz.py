@@ -98,6 +98,40 @@ def test_amplitude_pin_wins_over_stacked_intensities(mtz_dir, tmp_path):
     assert pinned.intensity_source is None
 
 
+def _rename(names):
+    return lambda ds: ds[["FP", "SIGFP", "FreeR_flag"]].rename(columns=names)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("label", ["FC", "FCALC", "F-model"])
+def test_a_calculated_column_is_read_only_when_named(mtz_dir, tmp_path, label):
+    """Model amplitudes are never taken for observations; the error lists the file's
+    columns and the option that names one. Named, the column loads."""
+    path = _rewrite(mtz_dir, tmp_path, _rename({"FP": label}))
+    with pytest.raises(ValueError, match="-csf") as error:
+        _load(path)
+    assert label in str(error.value) and "SIGFP" in str(error.value)
+
+    data = _load(path, {"F": label, "SIGF": "SIGFP"})
+    assert data.amplitude_source == label
+
+
+@pytest.mark.unit
+def test_an_unrecognised_observed_label_beside_a_calculated_one(mtz_dir, tmp_path):
+    """The measured column is asked for, not replaced by FC."""
+
+    def edit(ds):
+        ds["FC"] = ds["FP"].copy()
+        return ds[["FP", "SIGFP", "FC"]].rename(
+            columns={"FP": "Fobs_native", "SIGFP": "SIGFobs_native"}
+        )
+
+    path = _rewrite(mtz_dir, tmp_path, edit)
+    with pytest.raises(ValueError, match="Fobs_native"):
+        _load(path)
+    assert _load(path, {"F": "Fobs_native"}).amplitude_source == "Fobs_native"
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "pins",

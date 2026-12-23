@@ -36,7 +36,8 @@ class MTZReader:
     Reader for MTZ files: Miller indices, amplitudes/intensities, sigmas, flags.
 
     Column selection is by priority list (``AMPLITUDE_PRIORITY`` etc.) unless
-    ``column_names`` pins it. Populated by :meth:`read`; call the instance for
+    ``column_names`` pins it. Calculated columns such as ``FC`` or ``F-model`` are
+    read only when pinned. Populated by :meth:`read`; call the instance for
     ``(data, cell, spacegroup)``.
 
     Attributes
@@ -65,9 +66,6 @@ class MTZReader:
         "F_pk",
         "FO",
         "FODD",
-        "F-model",
-        "FC",
-        "FCALC",
     ]
 
     INTENSITY_PRIORITY = [
@@ -392,6 +390,11 @@ class MTZReader:
         sigma column is auto-discovered). A pin of one kind turns off the
         search for the other. Without a pin of its kind, the column anomalous
         stacking chose replaces the search.
+
+        Raises
+        ------
+        ValueError
+            If the file has no column recognised as observed data.
         """
         available_cols = set(self.mtz_data.columns)
 
@@ -426,6 +429,15 @@ class MTZReader:
                         amplitude_col = col
                         break
 
+        if intensity_col is None and amplitude_col is None:
+            raise ValueError(
+                "No observed amplitude or intensity column recognised in MTZ. "
+                "Calculated columns (FC, F-model, ...) are not taken for "
+                "observations. Name the column to read with column_names={'F': ...} "
+                "or, on the command line, -csf (-csf-dark/-csf-light). "
+                f"Available: {list(self.mtz_data.columns)}"
+            )
+
         # Extract intensity data
         if intensity_col:
             self.data["I"] = self.mtz_data[intensity_col].to_numpy().astype(np.float32)
@@ -458,21 +470,20 @@ class MTZReader:
                     )
                     self.data["SIGF_col"] = sigma_col
 
-        if intensity_col or amplitude_col:
-            # A sigma belongs to one data column; without a pin for that one it may not be
-            # the sigma of what is read (intensities, when there are any).
-            read = "I" if intensity_col else "F"
-            for kind in ("F", "I"):
-                pin = self.column_names.get(f"SIG{kind}")
-                if pin is None or kind in self.column_names:
-                    continue
-                if pin != self.data.get(f"SIG{read}_col"):
-                    log.warning(
-                        f"Requested sigma column '{pin}' is not applied to "
-                        f"'{self.data[f'{read}_col']}', the data column chosen "
-                        "automatically. Name its data column too (column_names, or -csf "
-                        "on the command line)."
-                    )
+        # A sigma belongs to one data column; without a pin for that one it may not be
+        # the sigma of what is read (intensities, when there are any).
+        read = "I" if intensity_col else "F"
+        for kind in ("F", "I"):
+            pin = self.column_names.get(f"SIG{kind}")
+            if pin is None or kind in self.column_names:
+                continue
+            if pin != self.data.get(f"SIG{read}_col"):
+                log.warning(
+                    f"Requested sigma column '{pin}' is not applied to "
+                    f"'{self.data[f'{read}_col']}', the data column chosen "
+                    "automatically. Name its data column too (column_names, or -csf "
+                    "on the command line)."
+                )
 
     def _extract_rfree_flags(self) -> None:
         """Extract R-free flags from the first integer ``RFREE_FLAG_NAMES`` column.
