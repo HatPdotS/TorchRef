@@ -213,7 +213,7 @@ def load_as_dataframe(
     Parses ATOM, HETATM and ANISOU records by fixed column positions. Serials
     above 99999 and residue numbers above 9999 are read as hybrid-36; a serial
     that is neither decimal nor hybrid-36 (``*****``) becomes the atom's 1-based
-    position.
+    position. The chain ID is read from columns 21-22, as gemmi reads it.
 
     Parameters
     ----------
@@ -251,7 +251,7 @@ def load_as_dataframe(
         (12, 16),
         (16, 17),
         (17, 20),
-        (21, 22),
+        (20, 22),
         (22, 26),
         (26, 27),
         (30, 38),
@@ -282,7 +282,8 @@ def load_as_dataframe(
 
     # serial, resseq and charge stay text until decoded below, so that a hybrid-36
     # value cannot give the ATOM and ANISOU merge keys different dtypes and a charge
-    # column holding only sign-first values ('-1') is not read as floats.
+    # column holding only sign-first values ('-1') is not read as floats. Chain "01"
+    # and residue "017" are names, not numbers.
     pdb = pd.read_fwf(
         filepath,
         names=names,
@@ -291,7 +292,7 @@ def load_as_dataframe(
         skipfooter=skipfooter,
         keep_default_na=False,
         na_values=[""],
-        dtype={"serial": str, "resseq": str, "charge": str},
+        dtype=dict.fromkeys(("serial", "resname", "chainid", "resseq", "charge"), str),
     )
     pdb["anisou_flag"] = False
 
@@ -318,7 +319,7 @@ def load_as_dataframe(
         (12, 16),
         (16, 17),
         (17, 20),
-        (21, 22),
+        (20, 22),
         (22, 26),
         (28, 35),
         (35, 42),
@@ -336,7 +337,7 @@ def load_as_dataframe(
         skipfooter=skipfooter,
         keep_default_na=False,
         na_values=[""],
-        dtype={"serial": str, "resseq": str},
+        dtype=dict.fromkeys(("serial", "resname", "chainid", "resseq"), str),
     )
     models = _model_numbers(filepath, skipheader, skipfooter)
     anisou = anisou.loc[anisou["ATOM"] == "ANISOU"].assign(model_num=models["ANISOU"])
@@ -543,13 +544,13 @@ def extract_link_records(filepath: str) -> pd.DataFrame:
                         "name1": line[12:16].strip(),
                         "altloc1": line[16:17].strip(),
                         "resname1": line[17:20].strip(),
-                        "chainid1": line[21:22].strip(),
+                        "chainid1": line[20:22].strip(),
                         "resseq1": _hy36_decode(line[22:26], 4),
                         "icode1": line[26:27].strip(),
                         "name2": line[42:46].strip(),
                         "altloc2": line[46:47].strip(),
                         "resname2": line[47:50].strip(),
-                        "chainid2": line[51:52].strip(),
+                        "chainid2": line[50:52].strip(),
                         "resseq2": _hy36_decode(line[52:56], 4),
                         "icode2": line[56:57].strip(),
                         "length": length,
@@ -720,19 +721,25 @@ def _format_atom_records(row, anisou: bool) -> str:
     return records
 
 
-def _write_atom_records(handle, df: pd.DataFrame, anisou: bool) -> None:
-    """Write one ATOM/HETATM record per row of ``df``, in row order.
+def _require_pdb_identities(df: pd.DataFrame) -> None:
+    """Raise if a chain name or residue number has no room in a PDB record.
 
-    With ``anisou``, rows whose ``anisou_flag`` is set also get an ANISOU
-    record. A row that cannot be formatted is skipped whole, with a printed
-    warning, so one bad value costs one atom rather than the file.
+    Called before the output file is opened. Writing such rows would merge chains or
+    shift every later column, and skipping them would lose whole residues.
 
     Raises
     ------
     ValueError
-        If a residue is numbered below -999, before any record of ``df`` is
-        written: no PDB file can hold it, so skipping would lose whole residues.
+        If a chain name is longer than two characters or a residue is numbered below
+        -999.
     """
+    chains = [chain for chain in map(_text, df["chainid"].unique()) if len(chain) > 2]
+    if chains:
+        raise ValueError(
+            f"{len(chains)} chain names are longer than the two characters a PDB "
+            f"record holds, starting with {', '.join(chains[:5])}. Write mmCIF instead "
+            "(cif.write_model, Model.write_cif)."
+        )
     low = df["resseq"] < -999
     if low.any():
         residues = df.loc[low, ["resname", "chainid", "resseq", "icode"]]
@@ -746,6 +753,15 @@ def _write_atom_records(handle, df: pd.DataFrame, anisou: bool) -> None:
             f"field cannot hold even in hybrid-36, starting with {listed}. Write "
             "mmCIF instead (cif.write_model, Model.write_cif)."
         )
+
+
+def _write_atom_records(handle, df: pd.DataFrame, anisou: bool) -> None:
+    """Write one ATOM/HETATM record per row of ``df``, in row order.
+
+    With ``anisou``, rows whose ``anisou_flag`` is set also get an ANISOU
+    record. A row that cannot be formatted is skipped whole, with a printed
+    warning, so one bad value costs one atom rather than the file.
+    """
     anisou = anisou and "anisou_flag" in df.columns and bool(df["anisou_flag"].any())
     columns = list(_ATOM_COLUMNS)
     if anisou:
@@ -810,8 +826,8 @@ def write(df: pd.DataFrame, filepath: str, metadata=None, connections=None) -> N
     KeyError
         If a required column is missing.
     ValueError
-        If a residue is numbered below -999, which no PDB file can hold; write
-        mmCIF instead.
+        If a chain name is longer than two characters or a residue is numbered below
+        -999, which no PDB file can hold; write mmCIF instead. No file is written.
 
     Notes
     -----
@@ -826,6 +842,7 @@ def write(df: pd.DataFrame, filepath: str, metadata=None, connections=None) -> N
     identifiers are written as they are (see
     :func:`torchref.utils.utils.sanitize_pdb_dataframe`).
     """
+    _require_pdb_identities(df)
     records = None
     if connections is not None:
         from torchref.io.cif import connection_records
@@ -877,10 +894,12 @@ def write_multi_model(
     KeyError
         If a DataFrame lacks a required column.
     ValueError
-        If a residue is numbered below -999, as in :func:`write`.
+        For the chain names and residue numbers :func:`write` refuses.
     """
     if not dataframes:
         return
+    for df in dataframes:
+        _require_pdb_identities(df)
 
     with open(filepath, "w") as f:
         # Write CRYST1 from first model if available
