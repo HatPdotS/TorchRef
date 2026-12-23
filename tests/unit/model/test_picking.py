@@ -105,3 +105,21 @@ def test_rules_reject_an_unknown_hbond_rule():
     """Only the two documented hydrogen-bond rules are accepted."""
     with pytest.raises(ValueError, match="hbond_rule"):
         WaterPickingRules(hbond_rule="closest")
+
+
+def test_a_pick_on_an_axis_carries_its_multiplicity(tmp_path):
+    """A peak on a twofold axis is one site that two operations leave in place; a peak
+    in a general position is left in place by the identity alone."""
+    path = tmp_path / "axis.pdb"
+    path.write_text(
+        "CRYST1   30.000   30.000   30.000  90.00  90.00  90.00 P 1 2 1       2\n"
+        "ATOM      1  O   ALA A   1       2.800  10.000   0.000  1.00 20.00"
+        "           O\n"
+        "END\n"
+    )
+    model = Model(device="cpu").load_pdb(str(path))
+    # The general peak comes with its image under (-x, y, -z).
+    density = blobs([(0.0, 10.0, 0.0), (5.6, 10.0, 0.0), (24.4, 10.0, 0.0)])
+    picks = pick_waters(model, density, density)
+    by_distance = picks.xyz[:, 0].abs().argsort()
+    assert picks.multiplicity[by_distance].tolist() == [2, 1]

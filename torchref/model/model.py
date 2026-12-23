@@ -1840,7 +1840,11 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
         b : float or torch.Tensor or numpy.ndarray
             Isotropic B-factors in Å², one value or shape ``(M,)``.
         occupancy : float or torch.Tensor or numpy.ndarray, default 1.0
-            Occupancies, one value or shape ``(M,)``.
+            Occupancies, one value or shape ``(M,)``. They are crystallographic: an
+            atom on a special position that ``n`` symmetry operations leave in place
+            has ``1 / n`` of its physical occupancy, because the structure factors sum
+            over every operation
+            (:func:`~torchref.topology.contacts.site_multiplicity`).
 
         Returns
         -------

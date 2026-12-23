@@ -2,7 +2,8 @@
 
 :func:`image_pairs` lists every symmetry or lattice image of a query site that lies
 within a radius of a reference site, and :func:`nearest_images` reduces that to the
-nearest reference per query. The non-bonded search (:mod:`torchref.topology.nonbonded`)
+nearest reference per query; :func:`site_multiplicity` counts the images of a site that
+are the site itself. The non-bonded search (:mod:`torchref.topology.nonbonded`)
 pairs a model with its own images; this pairs two different sets -- map peaks against
 atoms, picked sites against deposited ones -- with the same images: the operations and
 lattice offsets come from :func:`~torchref.topology.nonbonded.prefilter_symop_offsets`,
@@ -29,7 +30,13 @@ from torchref.topology.nonbonded import (
 if TYPE_CHECKING:
     from torchref.symmetry import Cell, Symmetry
 
-__all__ = ["ImagePairs", "NearestImages", "image_pairs", "nearest_images"]
+__all__ = [
+    "ImagePairs",
+    "NearestImages",
+    "image_pairs",
+    "nearest_images",
+    "site_multiplicity",
+]
 
 #: Image positions formed at once. The operations and offsets that can reach are
 #: taken in chunks of this many positions, so a full cell of sites in a high-symmetry
@@ -214,3 +221,35 @@ def nearest_images(
     nearest_index[query_index[order]] = reference_index[order]
     nearest_image[query_index[order]] = image[order]
     return NearestImages(nearest_distance, nearest_index, nearest_image)
+
+
+def site_multiplicity(
+    xyz: torch.Tensor, cell: "Cell", symmetry: "Symmetry"
+) -> np.ndarray:
+    """Number of symmetry operations that leave each site where it is.
+
+    Operations are counted with every lattice translation, the identity included, when
+    they move the site by less than
+    :data:`~torchref.topology.nonbonded.SPECIAL_POSITION_CUTOFF`: 1 for a general
+    position, ``n`` on an ``n``-fold axis. Structure factors sum over all operations,
+    so an atom that fills the site carries the occupancy ``1 / multiplicity``.
+
+    Parameters
+    ----------
+    xyz : torch.Tensor
+        Cartesian sites in Å, shape ``(n, 3)``.
+    cell : Cell
+        Unit cell.
+    symmetry : Symmetry
+        Symmetry operations of the crystal.
+
+    Returns
+    -------
+    numpy.ndarray
+        Integer counts, shape ``(n,)``.
+    """
+    pairs = image_pairs(xyz, xyz, cell, symmetry, SPECIAL_POSITION_CUTOFF)
+    itself = (pairs.query == pairs.reference) & (
+        pairs.identity | (pairs.distance < SPECIAL_POSITION_CUTOFF)
+    )
+    return np.bincount(pairs.query[itself], minlength=len(xyz))

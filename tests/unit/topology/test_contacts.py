@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from torchref.symmetry import Cell, SpaceGroup
-from torchref.topology.contacts import image_pairs, nearest_images
+from torchref.topology.contacts import image_pairs, nearest_images, site_multiplicity
 
 
 @pytest.fixture
@@ -95,3 +95,41 @@ def test_a_site_on_a_special_position_is_not_its_own_neighbour():
     assert nearest.distance[0] == pytest.approx(2.5, abs=1e-4)
     assert nearest.index[1] == 1
     assert nearest.distance[1] == pytest.approx(2.0, abs=1e-4)
+
+
+@pytest.mark.parametrize(
+    "spacegroup, site, expected",
+    [
+        ("P 4 3 2", (0.0, 0.0, 0.0), 24),
+        ("P 4 3 2", (0.0, 0.0, 9.0), 4),
+        ("P 4 3 2", (7.0, 7.0, 7.0), 3),
+        ("P 4 3 2", (40.0, 20.0, 49.0), 2),  # on an axis through the cell's middle
+        ("P 4 3 2", (3.0, 8.0, 14.0), 1),
+        ("C 1 2 1", (0.0, 9.0, 0.0), 2),
+        ("C 1 2 1", (0.3, 9.0, 0.0), 2),  # 0.6 Å from its own image
+        ("C 1 2 1", (0.5, 9.0, 0.0), 1),  # 1.0 Å from its own image
+    ],
+)
+def test_site_multiplicity_counts_the_operations_that_fix_a_site(
+    spacegroup, site, expected
+):
+    """The count is the order of the site symmetry: the axis through the site, with
+    the cell translation that brings the image back. Centring adds nothing to it, and
+    a site is on an axis when its image lies within the special-position cutoff."""
+    cell = Cell([40.0, 40.0, 40.0, 90.0, 90.0, 90.0])
+    count = site_multiplicity(torch.tensor([site]), cell, SpaceGroup(spacegroup))
+    assert count.tolist() == [expected]
+
+
+@pytest.mark.parametrize("name", ["1DAW", "3A5V", "3GR5", "3K7M", "7L84"])
+def test_deposited_special_positions_carry_the_reciprocal_occupancy(name, pdb_dir):
+    """In deposited models every atom on a special position has occupancy
+    1 / multiplicity, the convention the multiplicity is for."""
+    from torchref.model import Model
+
+    model = Model(device="cpu").load_pdb(str(pdb_dir / f"{name}.pdb"))
+    count = site_multiplicity(model.xyz().detach(), model.cell, model.spacegroup)
+    special = count > 1
+    assert special.any()
+    occupancy = model.occupancy().detach().numpy()[special]
+    np.testing.assert_allclose(occupancy, 1 / count[special], atol=1e-3)

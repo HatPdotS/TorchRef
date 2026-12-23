@@ -31,7 +31,8 @@ import numpy as np
 import torch
 
 from torchref.base.fourier.peaks import interpolate_trilinear, local_maxima
-from torchref.topology.contacts import image_pairs, nearest_images
+from torchref.config import get_int_dtype
+from torchref.topology.contacts import image_pairs, nearest_images, site_multiplicity
 
 if TYPE_CHECKING:
     from torchref.model.model import Model
@@ -100,6 +101,11 @@ class WaterPicks:
         mFo-DFc peak height in sigma, shape (n,).
     two_m : torch.Tensor
         2mFo-DFc at the site in sigma, shape (n,).
+    multiplicity : torch.Tensor
+        Symmetry operations that leave the site in place, shape (n,): 1 for a general
+        position, ``n`` on an ``n``-fold axis, where a full water has the occupancy
+        ``1 / n`` (:func:`~torchref.topology.contacts.site_multiplicity`). A site
+        near an axis is counted as on it and stays at its peak.
     counts : dict of str to int
         Sites left after each stage, in order.
     """
@@ -107,6 +113,7 @@ class WaterPicks:
     xyz: torch.Tensor
     height: torch.Tensor
     two_m: torch.Tensor
+    multiplicity: torch.Tensor
     counts: Dict[str, int] = field(default_factory=dict)
 
 
@@ -178,7 +185,13 @@ def pick_waters(
     )
     keep = two_m >= rules.min_two_m
     counts["density"] = int(keep.sum())
-    return WaterPicks(sites[keep], height[keep], two_m[keep], counts)
+    sites = sites[keep]
+    multiplicity = torch.as_tensor(
+        site_multiplicity(sites, cell, symmetry),
+        dtype=get_int_dtype(),
+        device=sites.device,
+    )
+    return WaterPicks(sites, height[keep], two_m[keep], multiplicity, counts)
 
 
 def cluster_peaks(
