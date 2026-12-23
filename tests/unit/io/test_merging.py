@@ -9,6 +9,7 @@ reflection has two observations.
 
 import math
 
+import gemmi
 import pytest
 import torch
 
@@ -245,3 +246,32 @@ def test_expansion_refuses_symmetry_equivalent_rows():
     dup = torch.cat([hkl, hkl[:5] * torch.tensor([-1, -1, 1], dtype=hkl.dtype)])
     with pytest.raises(ValueError, match="symmetry-equivalent"):
         SpaceGroup(SG).expand_hkl(dup)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("sg", ["H 3", "H 3 2"])
+def test_r_centred_data_survive_a_p1_round_trip(sg):
+    """An R-centred crystal has absences (-h+k+l != 3n), but none of its measured rows
+    is one: expansion to P1 and merging back return the complete set."""
+    cell = gemmi.UnitCell(110, 110, 70, 90, 90, 120)
+    group = gemmi.SpaceGroup(sg)
+    hkl = torch.tensor(gemmi.make_miller_array(cell, group, 2.5), dtype=torch.int32)
+    I = 10.0 + torch.arange(len(hkl), dtype=torch.float32) % 97
+    sigma = torch.ones_like(I)
+    d = ReflectionData.from_tensors(
+        hkl,
+        I.sqrt(),
+        sigma / (2.0 * I.sqrt()),
+        cell.parameters,
+        sg,
+        device="cpu",
+        I=I,
+        I_sigma=sigma,
+    )
+    p1 = d.expand_to_p1()
+    p1_expected = gemmi.make_miller_array(cell, group, 2.5, unique=False)
+    assert len(p1.hkl) == len(p1_expected)
+
+    merged, stats = merge_to_spacegroup(p1, sg)
+    assert stats.n_absent_obs == 0
+    assert _by_hkl(merged, merged.I) == pytest.approx(_by_hkl(d, d.I), rel=1e-5)
