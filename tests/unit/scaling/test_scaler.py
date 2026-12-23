@@ -232,3 +232,30 @@ class TestAnisotropyStart:
         assert torch.equal(scaler.U.detach(), first)
         correction = scaler.anisotropy_correction()
         assert torch.equal(correction, torch.ones_like(correction))
+
+
+class TestDtypeMove:
+    """A dtype move changes the scaler's precision, not what it scales to."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)
+    def test_bulk_solvent_survives_a_dtype_move(self, mtz_dir, pdb_dir, dtype):
+        """The cached solvent structure factors stay complex, so F_calc is unchanged."""
+        from torchref import ModelFT, ReflectionData
+        from torchref.scaling.scaler import Scaler
+
+        data = ReflectionData(device="cpu").load_mtz(str(mtz_dir / "1DAW.mtz"))
+        model = ModelFT(max_res=3.0, device="cpu").load_pdb(str(pdb_dir / "1DAW.pdb"))
+        scaler = Scaler(model, data)
+        scaler.initialize()
+        with torch.no_grad():
+            f_calc = model(data.hkl)
+            before = scaler(f_calc)
+            assert scaler._f_sol_raw.abs().max() > 0
+            scaler.to(dtype)
+            after = scaler(f_calc)
+
+        assert scaler._f_sol_raw.is_complex()
+        torch.testing.assert_close(
+            after, before, check_dtype=False, rtol=1e-4, atol=1e-2
+        )

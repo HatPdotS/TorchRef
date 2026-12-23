@@ -586,8 +586,7 @@ class ModelContext(DeviceMixin):
         topology: "Topology",
         values: AtomValues,
         dtype: torch.dtype,
-        *,
-        complete_hydrogens: bool = True,
+        added: np.ndarray,
     ) -> Tuple[AtomValues, np.ndarray]:
         """Change this context's atom set in place.
 
@@ -595,7 +594,9 @@ class ModelContext(DeviceMixin):
         structure-factor engines and the model hold this context by reference. Only
         what describes the atoms is replaced -- the topology, the altloc groups and
         the restraints, which are dropped and rebuilt on next access. The hydrogen
-        policy is applied to the new atoms as :meth:`derive` applies it.
+        policy is applied to the ``added`` atoms: ``"add"`` completes the residues they
+        are in and generates nothing elsewhere, so hydrogens removed earlier stay
+        removed.
 
         Parameters
         ----------
@@ -607,9 +608,9 @@ class ModelContext(DeviceMixin):
             Its starting values, row-aligned with ``topology``.
         dtype : torch.dtype
             Float dtype hydrogens are placed in.
-        complete_hydrogens : bool, default True
-            Under ``hydrogens="add"``, generate the hydrogens the new atom set lacks.
-            False leaves the set as given, for a removal that must not be undone.
+        added : numpy.ndarray
+            Boolean mask of the rows of ``topology`` that were not in the old atom
+            set, shape ``(N,)``; none are for a removal.
 
         Returns
         -------
@@ -621,16 +622,18 @@ class ModelContext(DeviceMixin):
         """
         self.topology = topology
         self.restraints = None
-        return self._settle(values, dtype, complete_hydrogens=complete_hydrogens)
+        return self._settle(values, dtype, added)
 
     def _settle(
         self,
         values: AtomValues,
         dtype: torch.dtype,
-        *,
-        complete_hydrogens: bool = True,
+        added: Optional[np.ndarray] = None,
     ) -> Tuple[AtomValues, np.ndarray]:
         """Apply the hydrogen policy to ``topology`` and ``values``; finish up.
+
+        ``added`` marks the atoms new to an existing set, whose residues are the ones
+        to complete with hydrogens; None completes every residue.
 
         Returns the settled values and, per settled atom, the row of the incoming
         ``topology`` it came from (the parent, for a generated hydrogen).
@@ -642,19 +645,23 @@ class ModelContext(DeviceMixin):
                 rows = np.nonzero(keep)[0]
                 self.topology = self.topology.gather(rows)
                 values = values.gather(rows)
-        if self.hydrogens == "add" and complete_hydrogens:
-            values, source = self._add_missing_hydrogens(values, dtype)
+        applies = added is None or bool(added.any())
+        if self.hydrogens == "add" and applies:
+            values, source = self._add_missing_hydrogens(values, dtype, added)
             rows = rows[source]
-        if self.hydrogens != "keep" and complete_hydrogens:
+        if self.hydrogens != "keep" and applies:
             self.hydrogens_generated = self.hydrogens == "add"
         self.register_altlocs()
         self.initialized = True
         return values, rows
 
     def _add_missing_hydrogens(
-        self, values: AtomValues, dtype: torch.dtype
+        self, values: AtomValues, dtype: torch.dtype, added: Optional[np.ndarray]
     ) -> Tuple[AtomValues, np.ndarray]:
         """Top up the hydrogens the atoms are missing.
+
+        In every residue, or with ``added`` (a boolean mask over the atoms) in the
+        residues that hold a marked atom.
 
         Returns the extended values and the row of the incoming atoms each one was
         gathered from (its parent, for a new hydrogen).
@@ -672,7 +679,14 @@ class ModelContext(DeviceMixin):
         xyz = torch.tensor(values.xyz, dtype=dtype)
         with quiet():
             restraints = self.build_restraints(xyz, nonbonded=False)
-        plan = plan_hydrogens(restraints.topology, restraints.cif_dict, xyz)
+        touched = None
+        if added is not None:
+            residue_of = self.topology.atoms.residue_of.cpu().numpy()
+            touched = np.zeros(self.topology.residues.n_residues, dtype=bool)
+            touched[residue_of[added]] = True
+        plan = plan_hydrogens(
+            restraints.topology, restraints.cif_dict, xyz, only=touched
+        )
         if restraints.missing_residues:
             log.warning(
                 "No restraint dictionary for "

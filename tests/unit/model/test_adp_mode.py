@@ -8,6 +8,7 @@ refined anisotropically). Uses 7L84 (a mixed iso/aniso deposited model).
 
 import math
 
+import numpy as np
 import pytest
 import torch
 
@@ -239,3 +240,29 @@ def test_written_b_is_the_equivalent_isotropic_b(aniso_model):
     b_eq = (EIGHT_PI_SQ / 3.0) * (u6[:, 0] + u6[:, 1] + u6[:, 2])
     written = torch.as_tensor(m.to_dataframe()["tempfactor"].to_numpy())
     torch.testing.assert_close(written, b_eq)
+
+
+@pytest.mark.unit
+def test_partition_follows_a_new_flag_at_the_old_address(pdb_dir):
+    """The iso/aniso split belongs to the flag tensor, not to the memory it occupies.
+
+    An allocator hands a freed tensor's address to the next allocation, whose version
+    counter starts at 0 again. Two tensors over one NumPy buffer are that situation
+    without relying on the allocator.
+    """
+    from torchref.model.model_ft import ModelFT
+
+    model = ModelFT(device="cpu").load_pdb(str(pdb_dir / "1DAW.pdb"))
+    storage = np.zeros(model.n_atoms, dtype=bool)
+    storage[:10] = True
+    model.aniso_flag = torch.from_numpy(storage)
+    address = model.aniso_flag.data_ptr()
+    assert model._aniso_indices.tolist() == list(range(10))
+
+    storage[:] = False
+    storage[20:30] = True
+    model.aniso_flag = torch.from_numpy(storage)
+    assert model.aniso_flag.data_ptr() == address and model.aniso_flag._version == 0
+
+    assert model._aniso_indices.tolist() == list(range(20, 30))
+    assert len(model._iso_indices) == model.n_atoms - 10

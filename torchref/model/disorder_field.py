@@ -33,6 +33,7 @@ from torchref.model.parameter_wrappers import (
     u6_to_matrix,
     u6_to_raw6,
 )
+from torchref.utils.caching import _TensorKey
 from torchref.utils.matmul import matmul
 from torchref.utils.utils import ModuleReference
 
@@ -1028,7 +1029,7 @@ class DisorderFieldTensor(MixedTensor):
         if self._xyz_fn is None:
             return base
         xyz = self._xyz_fn()
-        return base + ((xyz.data_ptr(), xyz._version),)
+        return base + (_TensorKey(xyz),)
 
     def _set_values(self, key, value: torch.Tensor) -> None:
         """Rejected: a node field cannot represent arbitrary per-atom values.

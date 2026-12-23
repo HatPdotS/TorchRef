@@ -499,3 +499,32 @@ def test_inherited_fix_and_refine_select_nodes(pdb_dir, mode):
     torch.testing.assert_close(
         field().detach(), before, rtol=1e-4, atol=1e-4 * float(before.abs().max())
     )
+
+
+@pytest.mark.unit
+def test_cache_tells_new_coordinates_at_the_old_address_apart(coords, target_b):
+    """New coordinates in memory the previous ones occupied are still new coordinates.
+
+    Two tensors over one NumPy buffer share address and version counter, as when an
+    allocator reuses a freed block, but not object identity.
+    """
+    storage = coords.numpy().copy()
+    current = {"xyz": torch.from_numpy(storage)}
+    field = DisorderFieldTensor(
+        initial_values=target_b,
+        xyz_fn=lambda: current["xyz"],
+        dtype=torch.float64,
+        n_nodes=12,
+        k_neighbors=6,
+    )
+    with torch.no_grad():
+        before = field().clone()
+        assert field() is field(), "unchanged coordinates should be served from cache"
+        address = current["xyz"].data_ptr()
+        storage[: len(storage) // 2, 0] += 4.0
+        current["xyz"] = torch.from_numpy(storage)
+        assert current["xyz"].data_ptr() == address
+
+        after = field()
+        assert not torch.allclose(after, before)
+        assert torch.equal(after, field.forward())

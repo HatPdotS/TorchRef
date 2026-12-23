@@ -34,7 +34,7 @@ from torchref.model.parameter_wrappers import (
     PositiveMixedTensor,
 )
 from torchref.symmetry import Cell, SpaceGroup
-from torchref.utils.caching import IdentityKey
+from torchref.utils.caching import IdentityKey, _TensorKey
 from torchref.utils.debug_utils import DebugMixin
 from torchref.utils.device_mixin import DeviceMovementMixin
 from torchref.utils.utils import sanitize_pdb_dataframe
@@ -198,7 +198,7 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
     # fingerprint of their inputs means there is no invalidation to remember:
     # every mutation that could change them changes the fingerprint, including an
     # in-place edit of ``aniso_flag`` (``_version`` moves) and a whole-tensor
-    # replacement (``data_ptr`` moves).
+    # replacement (another tensor object, even at the replaced one's address).
     #
     # Eager rebuilding is what made ``copy()`` fragile. A fresh copy is
     # constructed, then has its context replaced and its buffers cloned, so
@@ -211,9 +211,9 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
         flag = self.aniso_flag
         heavy = getattr(self, "_heavy_atom_mask", None)
         fp = (
-            (flag.data_ptr(), flag._version) if flag is not None else None,
+            None if flag is None else _TensorKey(flag),
             bool(self.ctx.hydrogens_in_xray),
-            None if heavy is None else (heavy.data_ptr(), heavy._version),
+            None if heavy is None else _TensorKey(heavy),
             self.n_atoms,
         )
         cached = getattr(self, "_sf_partition_cache", None)
@@ -225,7 +225,7 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
         sf_atoms = self._sf_atom_mask()
         if sf_atoms is not None:
             # The mask is part of the key, so re-key after building it.
-            fp = (fp[0], fp[1], (sf_atoms.data_ptr(), sf_atoms._version), fp[3])
+            fp = (fp[0], fp[1], _TensorKey(sf_atoms), fp[3])
             iso_mask = iso_mask & sf_atoms
             aniso_mask = aniso_mask & sf_atoms
 
@@ -1825,8 +1825,9 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
         The new atoms are isotropic. One naming an existing residue joins it, the
         others follow the current atoms (see
         :meth:`Topology.with_atoms <torchref.topology.topology.Topology.with_atoms>`),
-        and the context's hydrogen policy then applies as it does at load: ``"add"``
-        generates the hydrogens the new atoms lack, ``"strip"`` drops any they bring.
+        and the context's hydrogen policy then applies to them: ``"add"`` generates the
+        hydrogens missing from the residues the new atoms are in, and only those,
+        ``"strip"`` drops any the new atoms bring.
         See :meth:`remove_atoms` for what an atom-set change replaces.
 
         Parameters
@@ -1840,7 +1841,11 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
         b : float or torch.Tensor or numpy.ndarray
             Isotropic B-factors in Å², one value or shape ``(M,)``.
         occupancy : float or torch.Tensor or numpy.ndarray, default 1.0
-            Occupancies, one value or shape ``(M,)``.
+            Occupancies, one value or shape ``(M,)``. They are crystallographic: an
+            atom on a special position that ``n`` symmetry operations leave in place
+            has ``1 / n`` of its physical occupancy, because the structure factors sum
+            over every operation
+            (:func:`~torchref.topology.contacts.site_multiplicity`).
 
         Returns
         -------
@@ -1926,7 +1931,7 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
             raise ValueError("The selection matches every atom of the model.")
         topology, kept = self.ctx.topology.without_atoms(remove)
         values = self._current_values().gather(kept)
-        self._replace_atoms(topology, values, kept, complete_hydrogens=False)
+        self._replace_atoms(topology, values, kept)
         log.info(f"Removed {n_removed} atoms ({self.n_atoms} left)")
         return self
 
@@ -1953,7 +1958,6 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
         topology,
         values: AtomValues,
         origin: np.ndarray,
-        complete_hydrogens: bool = True,
     ) -> None:
         """Install a new atom set on this model, keeping the model and its context.
 
@@ -1965,9 +1969,8 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
             Its values, row-aligned with ``topology``.
         origin : numpy.ndarray
             Current row of each new atom, shape ``(N_new,)``; -1 for an atom the
-            model does not have yet. Refinable-set membership follows it.
-        complete_hydrogens : bool, default True
-            See :meth:`ModelContext.replace_atoms`.
+            model does not have yet. Refinable-set membership follows it, and a
+            hydrogen generated here takes its parent's.
         """
         sets = {
             target: getattr(self, f"{target}_mask").detach().cpu().numpy()
@@ -1980,16 +1983,26 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
             and not bool(getattr(self, target).refinable_mask.any())
             for target in self.PARAM_TYPES
         }
+        was_aniso = self.aniso_flag.detach().cpu().numpy()
+        origin = np.asarray(origin, dtype=np.int64)
         values, rows = self.ctx.replace_atoms(
-            topology, values, self.dtype_float, complete_hydrogens=complete_hydrogens
+            topology, values, self.dtype_float, added=origin < 0
         )
         self._install_parameters(values)
 
-        origin = np.asarray(origin, dtype=np.int64)[rows]
+        origin = origin[rows]
         carried = origin >= 0
+        # A generated hydrogen is isotropic whatever its parent is. On an anisotropic
+        # parent its B is refined if the parent's U is, and its U never.
+        demoted = carried & ~values.aniso
+        demoted[carried] &= was_aniso[origin[carried]]
         for target in self.PARAM_TYPES:
             mask = getattr(self, f"{target}_mask").detach().cpu().numpy().copy()
             mask[carried] = sets[target][origin[carried]]
+            if target == "adp":
+                mask[demoted] = sets["u"][origin[demoted]]
+            elif target == "u":
+                mask[demoted] = False
             setattr(
                 self,
                 f"{target}_mask",

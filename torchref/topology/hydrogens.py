@@ -586,7 +586,9 @@ def _place_group(
     return None
 
 
-def plan_hydrogens(topology, cif_dict: Dict, xyz) -> HydrogenPlan:
+def plan_hydrogens(
+    topology, cif_dict: Dict, xyz, only: Optional[np.ndarray] = None
+) -> HydrogenPlan:
     """Decide which hydrogens to add and place them from the template.
 
     Parameters
@@ -599,6 +601,9 @@ def plan_hydrogens(topology, cif_dict: Dict, xyz) -> HydrogenPlan:
         with coordinates for a residue to be hydrogenated.
     xyz : torch.Tensor
         Current coordinates, shape ``(N, 3)``.
+    only : numpy.ndarray, optional
+        Boolean mask over the residues, shape ``(n_residues,)``: the ones to complete.
+        Default is all of them.
 
     Returns
     -------
@@ -645,7 +650,8 @@ def plan_hydrogens(topology, cif_dict: Dict, xyz) -> HydrogenPlan:
     n_no_template = 0
 
     atom_resnames = topology.columns()["resname"]
-    for residue in range(residues.n_residues):
+    selected = range(residues.n_residues) if only is None else np.nonzero(only)[0]
+    for residue in selected:
         rows = np.arange(
             int(residues.atom_start[residue]), int(residues.atom_end[residue])
         )

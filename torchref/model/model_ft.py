@@ -771,12 +771,14 @@ class ModelFT(CachedForwardMixin, Model):
         """Add the water oxygens :meth:`pick_waters` finds to this model, in place.
 
         Each new water is an ``HOH`` oxygen in a chain the model does not use, with
-        occupancy 1 and the mean B of the model's non-water, non-hydrogen atoms
-        (phenix.refine's choice for new waters). They go in through
-        :meth:`~torchref.model.model.Model.add_atoms`: the context's hydrogen policy
-        applies to them, and everything sized to the atom table is replaced, so an
-        optimizer or ``LossState`` over this model is stale afterwards. For a
-        solvated copy, call it on :meth:`copy`.
+        occupancy 1 -- ``1 / n`` where ``n`` symmetry operations leave the site in
+        place (:attr:`~torchref.model.picking.WaterPicks.multiplicity`), since the
+        structure factors sum over all of them -- and the mean B of the model's
+        non-water, non-hydrogen atoms (phenix.refine's choice for new waters). They go
+        in through :meth:`~torchref.model.model.Model.add_atoms`: the context's
+        hydrogen policy applies to them, and everything sized to the atom table is
+        replaced, so an optimizer or ``LossState`` over this model is stale afterwards.
+        For a solvated copy, call it on :meth:`copy`.
 
         Parameters
         ----------
@@ -811,7 +813,8 @@ class ModelFT(CachedForwardMixin, Model):
             "resseq": np.arange(1, n + 1),
             "is_hetatm": np.ones(n, dtype=bool),
         }
-        return self.add_atoms(identity, picks.xyz, b=float(b))
+        occupancy = 1.0 / picks.multiplicity.to(self.dtype_float)
+        return self.add_atoms(identity, picks.xyz, b=float(b), occupancy=occupancy)
 
     def state_dict(self, destination=None, prefix="", keep_vars=False):
         """
