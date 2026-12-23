@@ -60,8 +60,9 @@ def test_repeated_link_record_contributes_one_edge(tmp_path):
     """The parser keeps both records; the graph carries one bond and one restraint."""
     path = tmp_path / "dup_link.pdb"
     text = _LEU_MSE.format(links=_LINK + "\n" + _LINK)
-    # MSE renumbered 75: no peptide link forms, so the C-N bond comes from LINK alone.
-    path.write_text(text.replace("MSE A  73", "MSE A  75"))
+    # MSE in a chain of its own: no peptide link forms, so the C-N bond comes from
+    # LINK alone.
+    path.write_text(text.replace("MSE A  73", "MSE B  73"))
     model = _load(path)
     restraints = model.restraints
     atoms = restraints.topology.atoms
@@ -69,7 +70,7 @@ def test_repeated_link_record_contributes_one_edge(tmp_path):
     assert len(restraints.links) == 2
     link_rows = atoms.bonds.origin("link")
     assert len(link_rows) == 1
-    n_mse = _row(model, "A", 75, "N")
+    n_mse = _row(model, "B", 73, "N")
     assert int(atoms.degree(n_mse)) == 2  # CA and the previous C
 
 
@@ -122,6 +123,128 @@ def test_consecutive_numbers_across_a_chain_break_get_no_peptide_link(tmp_path):
     assert "peptide" not in topology.atoms.bonds.origin_bounds
     assert int(topology.atoms.degree(_row(model, "A", 42, "N"))) == 1
     assert not topology.is_polymer.any()
+
+
+def _renumbered(src, dst, number, move_last=()):
+    """Copy of a PDB with chain A's polymer residues renumbered through ``number``.
+
+    ``number(resseq)`` returns the new ``(resseq, icode)``; coordinates, names and,
+    apart from the residues in ``move_last``, the order of the atoms stay. Those in
+    ``move_last`` (original numbers) become HETATM records at the end of the file.
+    CONECT, LINK and SSBOND records are left out.
+    """
+    lines, last = [], []
+    for line in src.read_text().splitlines():
+        if line.startswith(("CONECT", "LINK", "SSBOND", "CISPEP", "TER", "END")):
+            continue
+        if line.startswith("ATOM"):
+            old = int(line[22:26])
+            resseq, icode = number(old)
+            line = f"{line[:22]}{resseq:>4d}{icode:1s}{line[27:]}"
+            if old in move_last:
+                last.append("HETATM" + line[6:])
+                continue
+        lines.append(line)
+    dst.write_text("\n".join(lines + last + ["END"]) + "\n")
+    return dst
+
+
+def _identities(restraints):
+    """Every bonded restraint group as ``{group: {atom xyz tuples + values}}``.
+
+    Atoms are named by position in the file's own coordinates, so the restraints of a
+    renumbered or reordered copy compare with the original's.
+    """
+    xyz = restraints._last_vdw_build_xyz.numpy().round(3)
+    atom = [tuple(row) for row in xyz.tolist()]
+    out = {}
+    for name, group in _restraint_groups(restraints):
+        rows = [tuple(atom[i] for i in row) for row in group["indices"].tolist()]
+        values = [
+            group[prop].reshape(len(rows), -1).tolist()
+            for prop in sorted(group)
+            if prop != "indices"
+        ]
+        out[name] = {
+            (frozenset(row), *(tuple(v[i]) for v in values))
+            for i, row in enumerate(rows)
+        }
+    out["ramachandran"] = {
+        (*(atom[i] for i in phi), *(atom[i] for i in psi), kind)
+        for phi, psi, kind in zip(
+            restraints._rama_phi_indices.tolist(),
+            restraints._rama_psi_indices.tolist(),
+            restraints._rama_surface_type.tolist(),
+        )
+    }
+    return out
+
+
+def _skipping(resseq):
+    """Numbers that jump by 1 after residue 99 and by 1000 after residue 199."""
+    return resseq + (resseq >= 100) + 1000 * (resseq >= 200), ""
+
+
+def _descending(resseq):
+    """Residues 100 to 103 as 103C, 103B, 103A, 103, thrombin's 1H to 1A, 1."""
+    return {100: (103, "C"), 101: (103, "B"), 102: (103, "A")}.get(resseq, (resseq, ""))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "number, move_last",
+    [(_skipping, ()), (_descending, ()), (lambda n: (n, ""), (100,))],
+    ids=["numbers skip", "insertion codes descend", "one residue filed last"],
+)
+def test_a_chain_keeps_its_restraints_however_it_is_numbered(
+    pdb_dir, tmp_path, number, move_last
+):
+    """1DAW renumbered, or with one residue filed as HETATM after the waters, carries
+    the restraints of the deposited file: every bond, angle, torsion, chiral and
+    plane, the Ramachandran pairs, the template of each residue, the hydrogens each
+    atom lacks and the riding ones."""
+    source = pdb_dir / "1DAW.pdb"
+    same = _load(_renumbered(source, tmp_path / "same.pdb", lambda n: (n, "")))
+    other = _load(_renumbered(source, tmp_path / "other.pdb", number, move_last))
+    reference, found = same.restraints, other.restraints
+
+    links = reference.topology.residues.links_of_kind("TRANS")
+    assert len(links) == 326
+    assert len(found.topology.residues.links_of_kind("TRANS")) == len(links)
+    expected, built = _identities(reference), _identities(found)
+    assert built.keys() == expected.keys()
+    for name in expected:
+        assert built[name] == expected[name], name
+    assert sorted(found.topology.residues.template_key) == sorted(
+        reference.topology.residues.template_key
+    )
+    assert (
+        found.topology.atoms.implicit_h_count().sum()
+        == reference.topology.atoms.implicit_h_count().sum()
+    )
+    assert found.h_topo.n_hydrogens == reference.h_topo.n_hydrogens
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("resseq", [43, 900])
+def test_an_amino_acid_filed_after_the_chain_is_not_linked(tmp_path, resseq):
+    """A free glycine and a water next in the file to a chain end, 8 Å away, stay
+    unlinked whether or not the glycine's number continues the chain."""
+    text = _CHAIN_BREAK.replace("SER A  42", f"GLY A{resseq:4d}")
+    lines = [
+        line.replace("ATOM  ", "HETATM") if "GLY A" in line else line
+        for line in text.splitlines()
+        if not (" CB  GLY" in line or " OG  GLY" in line or line == "END")
+    ]
+    lines.append(
+        "HETATM  300  O   HOH A 901     103.000  23.000  16.500  1.00 30.00"
+        "           O"
+    )
+    path = tmp_path / "free_glycine.pdb"
+    path.write_text("\n".join(lines + ["END"]) + "\n")
+    topology = _load(path).restraints.topology
+    assert topology.n_residues == 3
+    assert len(topology.residues.link_pairs) == 0
 
 
 @pytest.mark.unit

@@ -35,16 +35,19 @@ Restraints Without Coordinates
 ------------------------------
 
 A model read from a file has its connectivity completed from its coordinates:
-sequence neighbours are peptide-bonded when their C and N lie within 2 Å, and two
-cysteines are bridged when their SG lie within 2.5 Å. That is right for a deposited
-structure and wrong for coordinates that are not yet trustworthy -- a sample from a
-structure generator, a prediction before refinement -- where a stretched bond would
-silently drop its restraints. Two settings on the context take both decisions away
-from the coordinates:
+neighbouring residues of a chain are peptide-bonded when their C and N lie
+within 2 Å, neighbouring nucleotides are linked when the O3' of one lies within
+2.4 Å of the P of the next, both whatever the residue numbers, and two cysteines
+are bridged when their SG lie within 2.5 Å. That is right for a deposited
+structure and wrong for coordinates that are not yet trustworthy -- a sample
+from a structure generator, a prediction before refinement -- where a stretched
+bond would silently drop its restraints. Two settings on the context take these
+decisions away from the coordinates:
 
 ``peptide_links="sequence"``
-    Every pair of sequence-adjacent peptide residues is bonded. A chain break has
-    to show in the residue numbering.
+    Every pair of consecutively numbered peptide residues is bonded, and every such
+    pair of nucleotides. A chain break has to show in the residue numbering, and
+    nothing else may: a gap in the numbers is read as a break.
 
 ``disulfides="open"``
     No cysteines are bonded. Instead every pair of cysteine sulfurs may approach to
@@ -84,13 +87,28 @@ template declares an L centre.
 Links and Their Modifications
 -----------------------------
 
+Four kinds of link join residues:
+
+- **Peptide bonds** between chain neighbours (library links ``TRANS`` and, before a
+  proline, ``PTRANS``): bond, angles, planes, omega and the Ramachandran pair.
+- **Phosphodiester bonds** between neighbouring nucleotides of a DNA or RNA chain
+  (library link ``p``): the O3'-P bond, its four angles, and the epsilon, zeta and
+  alpha torsions. Angles alone hold the phosphorus tetrahedral; the link's
+  unsigned chiral centre is not added.
+- **Disulfides** (library link ``disulf``): bond, angles and torsion.
+- **LINK records** of the file (``_struct_conn`` in mmCIF): the bond alone,
+  restrained to the length the record gives.
+
+Atoms up to three bonds apart across any of them are left out of the non-bonded
+term.
+
 The monomer library defines each amino acid **free**, not in-chain: ``ALA``
 carries ``OXT`` and a protonated ``N``, with carboxylate and ammonium geometry.
 Forming a bond to a neighbour therefore does more than add restraints across the
 link — it also *changes* the residue's own. The ``chem_link`` table names a
 modification per partner (``TRANS`` applies ``DEL-OXT`` to the residue donating
 its C and ``DEL-HN1`` to the one donating its N; proline uses ``DEL-HNP``), and
-TorchRef applies them when it builds the peptide links.
+TorchRef applies them when it builds the link.
 
 What that means for the numbers you will see: a linked residue is restrained to
 ``CA-C-O`` 120.6° and ``N-CA`` 1.453 Å, not the free 117.2° and ~1.48 Å, and its
@@ -99,6 +117,11 @@ The targets are chosen so the restraints close: the intra-residue ``CA-C-O``
 plus the link's ``CA-C-N`` and ``O-C-N`` sum to exactly 360° around the planar
 carbonyl carbon, and ``CA-N-H`` plus ``C-N-CA`` and ``C-N-H`` likewise around the
 amide nitrogen.
+
+A nucleotide is modified the same way: ``DEL_HO3p`` on the residue donating its
+O3' removes the hydroxyl hydrogen, and ``DEL_OP3`` on the one donating its P
+removes the third terminal oxygen and gives the phosphate its in-chain lengths
+and angles.
 
 Chain termini are left unmodified on purpose — a real C-terminus keeps its
 ``OXT`` and carboxylate geometry, a real N-terminus its ammonium — so a
@@ -124,16 +147,17 @@ Restraints are reached through a nested-dict interface, ``[type][origin][field]`
   ``indices`` and ``sigmas``, no ``"all"``). Note ``"plane"`` in *storage* — the
   matching *target* and its ``stats()`` entry are called ``"planarity"``.
 - **Origins** are where the restraint came from: ``"intra"``, ``"link"``,
-  ``"peptide"``, ``"disulfide"``, and for torsions ``"cbeta"`` / ``"phi"`` /
-  ``"psi"`` / ``"omega"``. ``"cbeta"`` holds the two C-beta dihedrals per
-  amino acid (``N-C-CA-CB`` and ``C-N-CA-CB``, σ 2.5°, Phenix's targets), which
-  fix the in-plane CB tilt that the CA angles and the chiral volume leave loose.
+  ``"peptide"``, ``"phosphodiester"``, ``"disulfide"``, and for torsions
+  ``"cbeta"`` / ``"phi"`` / ``"psi"`` / ``"omega"``. ``"cbeta"`` holds the two
+  C-beta dihedrals per amino acid (``N-C-CA-CB`` and ``C-N-CA-CB``, σ 2.5°,
+  Phenix's targets), which fix the in-plane CB tilt that the CA angles and the
+  chiral volume leave loose.
 - ``"all"`` is the merged origin the targets actually read. It is built with the
   rest when the restraints are built; a type with nothing to merge (the torsions
   of a glycine-only model without hydrogens) has none, so probe with ``in``.
   Bond and angle ``"all"`` merge every origin; torsion ``"all"`` merges only
-  ``"intra"``, ``"disulfide"`` and ``"cbeta"``, because phi/psi carry no
-  reference values and omega has its own target.
+  ``"intra"``, ``"disulfide"``, ``"cbeta"`` and ``"phosphodiester"``, because
+  phi/psi carry no reference values and omega has its own target.
 - **Flat types** with no origin level: ``"vdw"`` and ``"chiral"`` are indexed
   straight by field, ``restraints.restraints["vdw"]["indices"]``.
 - **Fields** beyond the three above, where the restraint type has them:

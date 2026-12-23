@@ -3,11 +3,11 @@
 The input carries identity only (:meth:`Topology.from_table`); this module adds the
 edges. Intra-residue edges are matched template by template through the matchers in
 :mod:`torchref.topology.matchers`. Inter-residue edges come from the
-``InterResidue*Builder`` classes over the residue graph's peptide links, disulfides are
-found by SG-SG distance, and ``LINK`` records are resolved by residue identity. Every
-edge index is an atom row of the topology.
+``InterResidue*Builder`` classes over the residue graph's peptide and phosphodiester
+links, disulfides are found by SG-SG distance, and ``LINK`` records are resolved by
+residue identity. Every edge index is an atom row of the topology.
 
-Coordinates are read for what the identity leaves undecided: which sequence neighbours
+Coordinates are read for what the identity leaves undecided: which chain neighbours
 are bonded, which cysteines are bridged, each sugar's pucker, each proline's cis or
 trans, each C-alpha's hand. ``peptide_links="sequence"`` and ``disulfides="open"`` take
 the first two decisions away from them, and the build then runs without coordinates at
@@ -27,7 +27,7 @@ from torchref.topology.builders import (
     InterResidueBondBuilder,
     InterResiduePlaneBuilder,
     InterResidueTorsionBuilder,
-    PeptideResidues,
+    LinkedResidues,
     PreprocessedCIF,
     _conformer_maps,
     _matching_conformers,
@@ -45,6 +45,7 @@ from torchref.topology.residue_graph import (
     check_link_modes,
     find_disulfide_links,
     find_peptide_links,
+    find_phosphodiester_links,
 )
 from torchref.topology.restraint_sets import to_tensor
 from torchref.topology.templates import resolve_template_keys
@@ -66,12 +67,13 @@ def _atom_columns(topology: Topology) -> Dict[str, np.ndarray]:
     return cols
 
 
-def _chemical_nodes(cols, nodes, peptide_pairs):
+def _chemical_nodes(cols, nodes, *link_pairs):
     """Expand sequence positions into chemical identities for template matching.
 
     Blank-altloc atoms participate in every chemical conformer at their position.
     ``index`` continues to address the original atom order, including when shared
-    atoms are duplicated in this temporary matching view.
+    atoms are duplicated in this temporary matching view. Each list of residue pairs in
+    ``link_pairs`` comes back as the pairs of its chemical identities.
     """
     rows, identities, owners, starts, ends = [], [], [], [], []
     variants = {}
@@ -97,7 +99,10 @@ def _chemical_nodes(cols, nodes, peptide_pairs):
     chemical["resname"] = expanded["resname"][starts]
     chemical["atom_start"] = np.asarray(starts, dtype=np.int64)
     chemical["atom_end"] = np.asarray(ends, dtype=np.int64)
-    pairs = [(a, b) for i, j in peptide_pairs for a in variants[i] for b in variants[j]]
+    pairs = [
+        [(a, b) for i, j in linked for a in variants[i] for b in variants[j]]
+        for linked in link_pairs
+    ]
     return expanded, chemical, pairs, rows, owners
 
 
@@ -476,7 +481,7 @@ def _match_intra_planes(
 
 
 def _inter_residue_edges(
-    residues: PeptideResidues,
+    residues: LinkedResidues,
     link_dict: Optional[Dict],
 ) -> Tuple[Dict[str, Dict[str, np.ndarray]], Dict[str, Dict], Dict[str, Dict]]:
     """Peptide edges, their values, and the Ramachandran pairing, from the builders.
@@ -575,6 +580,57 @@ def _inter_residue_edges(
     return indices, values, extras
 
 
+def _group_arrays(
+    groups: Dict[str, Optional[Dict[str, torch.Tensor]]],
+) -> Tuple[Dict[str, np.ndarray], Dict[str, Dict[str, np.ndarray]]]:
+    """Builder groups per edge type as index arrays and value arrays, empty ones out."""
+    indices: Dict[str, np.ndarray] = {}
+    values: Dict[str, Dict[str, np.ndarray]] = {}
+    for edge_type, group in groups.items():
+        if not group:
+            continue
+        indices[edge_type] = group["indices"].cpu().numpy()
+        values[edge_type] = {
+            prop: tensor.cpu().numpy()
+            for prop, tensor in group.items()
+            if prop != "indices" and tensor is not None
+        }
+    return indices, values
+
+
+def _phosphodiester_edges(
+    residues: LinkedResidues, link_dict: Optional[Dict]
+) -> Tuple[Dict[str, np.ndarray], Dict[str, Dict[str, np.ndarray]]]:
+    """Bond, angle and torsion edges of the O3'-P links, with values.
+
+    The library's ``p`` link also lists the phosphorus as a chiral centre of either
+    hand. It is left out: the angles at P already fix the size of that volume, and an
+    unsigned centre fixes nothing else.
+
+    Returns
+    -------
+    indices : dict
+        ``{'bond'|'angle'|'torsion': (E, k) array}``, omitting types with no edges.
+    values : dict
+        ``{edge type: {property: array}}`` for the same edges.
+    """
+    if not residues.pairs or not link_dict or "p" not in link_dict:
+        return {}, {}
+    link = link_dict["p"]
+    cpu = torch.device("cpu")
+    torsions = InterResidueTorsionBuilder()
+    if link.get("torsions") is not None:
+        for _, _, map_i, map_next in residues.conformer_pairs():
+            torsions.process_link_torsions(map_i, map_next, link["torsions"])
+    return _group_arrays(
+        {
+            "bond": InterResidueBondBuilder().build(residues, link, cpu),
+            "angle": InterResidueAngleBuilder().build(residues, link, cpu),
+            "torsion": torsions.finalize_links(cpu),
+        }
+    )
+
+
 def _origins(
     intra: np.ndarray,
     inter: Dict[str, np.ndarray],
@@ -643,25 +699,15 @@ def _disulfide_edges(
             if disulf.get("angles") is not None:
                 angle_builder.process_disulfide_angles(map_a, map_b, disulf["angles"])
             if disulf.get("torsions") is not None:
-                torsion_builder.process_disulfide_torsions(
-                    map_a, map_b, disulf["torsions"]
-                )
+                torsion_builder.process_link_torsions(map_a, map_b, disulf["torsions"])
 
-    values: Dict[str, Dict[str, np.ndarray]] = {}
-    for edge_type, group in (
-        ("bond", bond_builder.finalize(cpu)),
-        ("angle", angle_builder.finalize(cpu)),
-        ("torsion", torsion_builder.finalize_disulfide(cpu)),
-    ):
-        if not group:
-            continue
-        out[edge_type] = group["indices"].cpu().numpy()
-        values[edge_type] = {
-            prop: tensor.cpu().numpy()
-            for prop, tensor in group.items()
-            if prop != "indices" and tensor is not None
+    return _group_arrays(
+        {
+            "bond": bond_builder.finalize(cpu),
+            "angle": angle_builder.finalize(cpu),
+            "torsion": torsion_builder.finalize_links(cpu),
         }
-    return out, values
+    )
 
 
 #: C-beta dihedral targets in degrees, ``(N-C-CA-CB, C-N-CA-CB)``, for L residues. These
@@ -796,10 +842,10 @@ def _link_record_edges(
 ) -> Tuple[np.ndarray, List[Tuple[int, int]], Dict[str, np.ndarray]]:
     """Bond edges for the accepted ``LINK`` records, and the atom pairs they join.
 
-    A record duplicating an auto-detected peptide or disulfide bond (``linked_bonds``,
-    ``(E, 2)`` atom rows each) is dropped, since that link already contributed its bond,
-    angles and torsions; so is a record repeating an earlier one, which would otherwise
-    add a second bond edge and a second restraint on the same pair.
+    A record duplicating an auto-detected peptide, phosphodiester or disulfide bond
+    (``linked_bonds``, ``(E, 2)`` atom rows each) is dropped, since that link already
+    contributed its bond, angles and torsions; so is a record repeating an earlier one,
+    which would otherwise add a second bond edge and a second restraint on the same pair.
 
     Returns
     -------
@@ -1001,24 +1047,24 @@ def build_topology_with_values(
         Restraint dictionary keyed by residue name.
     xyz : torch.Tensor or None
         Cartesian coordinates in Å, shape ``(N, 3)``. Peptide links are detected by
-        C-N and disulfides by SG-SG distance unless the two modes below say otherwise,
-        and each nucleotide's sugar pucker, proline's cis or trans omega and C-alpha's
-        hand are chosen from them. None is accepted once neither mode reads
-        coordinates; the pucker is then the template's first, every proline trans and
-        the hand the template's.
+        C-N, phosphodiester links by O3'-P and disulfides by SG-SG distance unless the
+        two modes below say otherwise, and each nucleotide's sugar pucker, proline's
+        cis or trans omega and C-alpha's hand are chosen from them. None is accepted
+        once neither mode reads coordinates; the pucker is then the template's first,
+        every proline trans and the hand the template's.
     link_dict : dict, optional
         Link-type definitions. Without it no inter-residue edges are built.
     link_list : pandas.DataFrame, optional
-        Link table used to resolve which modifications a peptide link applies.
+        Link table used to resolve which modifications a peptide or phosphodiester
+        link applies.
     links : pandas.DataFrame, optional
         Parsed PDB ``LINK`` records. Each record that resolves to two distinct atoms and
-        does not duplicate an auto-detected peptide or disulfide bond contributes one
-        bond edge.
+        does not duplicate an auto-detected bond contributes one bond edge.
     device : torch.device, optional
         Where to place the edge blocks.
     peptide_links : {"distance", "sequence"}, default "distance"
-        ``"sequence"`` bonds every pair of sequence-adjacent peptide residues without
-        looking at their separation; see
+        ``"sequence"`` bonds every pair of consecutively numbered peptide residues, and
+        of nucleotides, without looking at their separation; see
         :func:`~torchref.topology.residue_graph.find_peptide_links`.
     disulfides : {"detect", "open"}, default "detect"
         ``"open"`` builds no disulfide edges, whatever the SG-SG distances.
@@ -1055,20 +1101,26 @@ def build_topology_with_values(
     n_res = len(nodes["chain"])
 
     spans = list(zip(nodes["atom_start"].tolist(), nodes["atom_end"].tolist()))
-    c_rows = [s + np.flatnonzero(cols["name"][s:e] == "C") for s, e in spans]
-    n_rows = [s + np.flatnonzero(cols["name"][s:e] == "N") for s, e in spans]
-    # Paired by C-N distance whatever the record type, so a polymer residue written as
+    c_rows, n_rows, o3_rows, p_rows = (
+        [s + np.flatnonzero(cols["name"][s:e] == name) for s, e in spans]
+        for name in ("C", "N", "O3'", "P")
+    )
+    # Paired by distance whatever the record type, so a polymer residue written as
     # HETATM (MSE, SEP, ...) takes the link, patching and backbone terms of its
     # ATOM neighbours.
-    peptide_pairs = find_peptide_links(
-        nodes, c_rows, n_rows, xyz if peptide_links == "distance" else None
-    )
+    link_xyz = xyz if peptide_links == "distance" else None
+    peptide_pairs = find_peptide_links(nodes, c_rows, n_rows, link_xyz)
+    phosphodiester_pairs = find_phosphodiester_links(nodes, o3_rows, p_rows, link_xyz)
 
     match_cols, chemical_nodes, chemical_pairs, source_rows, owners = _chemical_nodes(
-        cols, nodes, peptide_pairs
+        cols, nodes, peptide_pairs, phosphodiester_pairs
     )
     comp_dict, chemical_keys = resolve_template_keys(
-        chemical_nodes["resname"], chemical_pairs, cif_dict, link_list
+        chemical_nodes["resname"],
+        chemical_pairs[0],
+        cif_dict,
+        link_list,
+        phosphodiester_pairs=chemical_pairs[1],
     )
     template_key = np.asarray(nodes["resname"], dtype=object).copy()
     _, first_variant = np.unique(owners, return_index=True)
@@ -1119,9 +1171,15 @@ def build_topology_with_values(
         match_cols, chemical_nodes, chemical_keys, pp_cif
     )
     inter, inter_values, extras = _inter_residue_edges(
-        PeptideResidues(topology, peptide_pairs, coords),
+        LinkedResidues(topology, peptide_pairs, coords),
         link_dict,
     )
+    phosphodiester, phosphodiester_values = _phosphodiester_edges(
+        LinkedResidues(topology, phosphodiester_pairs, coords), link_dict
+    )
+    for edge_type, rows in phosphodiester.items():
+        inter[edge_type]["phosphodiester"] = rows
+        inter_values[edge_type]["phosphodiester"] = phosphodiester_values[edge_type]
 
     residue_of_row = {}
     for r in range(n_res):
@@ -1147,7 +1205,7 @@ def build_topology_with_values(
         links,
         [
             bonds
-            for bonds in (inter["bond"].get("peptide"), disulfide.get("bond"))
+            for bonds in (*inter["bond"].values(), disulfide.get("bond"))
             if bonds is not None
         ],
     )
@@ -1156,6 +1214,7 @@ def build_topology_with_values(
     index_to_residue = {int(cols["index"][row]): r for row, r in residue_of_row.items()}
 
     link_pairs = [(a, b, "TRANS") for a, b in peptide_pairs]
+    link_pairs += [(a, b, "p") for a, b in phosphodiester_pairs]
     disulf_residue_pairs = sorted(
         {
             (

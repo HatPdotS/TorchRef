@@ -5,10 +5,13 @@ applies the modifications the ``chem_link`` table names -- ``DEL-OXT`` to the re
 donating its C, ``DEL-HN1`` (``DEL-HNP`` for proline) to the residue donating its N --
 which delete the restraints the link makes meaningless and overwrite the targets that
 change. A residue therefore draws its restraints from a *patched* template, identified
-by a key such as ``'ALA:DEL-HN1+DEL-OXT'``.
+by a key such as ``'ALA:DEL-HN1+DEL-OXT'``. A phosphodiester bond does the same to
+nucleotides: ``DEL_HO3p`` to the residue donating its O3', ``DEL_OP3`` to the residue
+donating its P.
 
 Chain termini are deliberately left unpatched: a real C-terminus keeps its ``OXT`` and
-carboxylate geometry, a real N-terminus its ammonium.
+carboxylate geometry, a real N-terminus its ammonium, a 3' end its hydroxyl and a
+5' phosphate its third oxygen.
 """
 
 from typing import Dict, Sequence, Tuple
@@ -30,6 +33,7 @@ def resolve_template_keys(
     peptide_pairs: Sequence[Tuple[int, int]],
     cif_dict: Dict,
     link_list,
+    phosphodiester_pairs: Sequence[Tuple[int, int]] = (),
 ) -> Tuple[Dict, np.ndarray]:
     """Assign each residue the template it should draw restraints from.
 
@@ -45,6 +49,8 @@ def resolve_template_keys(
         Link-type definitions, as
         :func:`~torchref.topology.monomer.cif.read_link_definitions` returns
         them. None disables patching.
+    phosphodiester_pairs : sequence of tuple of int, default ()
+        ``(donates O3', donates P)`` residue index pairs.
 
     Returns
     -------
@@ -58,21 +64,21 @@ def resolve_template_keys(
     comp_dict = dict(cif_dict)
     keys = np.array([str(r) for r in resnames], dtype=object)
 
-    if not cif_dict or link_list is None or len(peptide_pairs) == 0:
+    if not cif_dict or link_list is None:
         return comp_dict, keys
 
     modifications = link_modifications(link_list)
-    if "TRANS" not in modifications:
-        return comp_dict, keys
-    trans_mods = modifications["TRANS"]
+    trans_mods = modifications.get("TRANS", (None, None))
     proline_mods = modifications.get("PTRANS", trans_mods)
+    phosphodiester_mods = modifications.get("p", (None, None))
+    linked = [
+        (pair, proline_mods if str(resnames[pair[1]]) == "PRO" else trans_mods)
+        for pair in peptide_pairs
+    ] + [(pair, phosphodiester_mods) for pair in phosphodiester_pairs]
 
     mods_by_residue: Dict[int, set] = {}
-    for res_c, res_n in peptide_pairs:
-        donor_mod, acceptor_mod = (
-            proline_mods if str(resnames[res_n]) == "PRO" else trans_mods
-        )
-        for res_idx, mod_id in ((res_c, donor_mod), (res_n, acceptor_mod)):
+    for pair, mods in linked:
+        for res_idx, mod_id in zip(pair, mods):
             if mod_id is None:
                 continue
             mods_by_residue.setdefault(res_idx, set()).add(mod_id)

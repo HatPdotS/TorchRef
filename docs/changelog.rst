@@ -34,6 +34,8 @@ Performance
 Fixes that change results
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 - ``Model.rotate`` and oriented molecular-replacement search models rotate anisotropic ADPs
+- Peptide bonds are restrained across residue numbers that skip and insertion codes that do not ascend
+- DNA and RNA chains are linked: O3'-P bonds, angles and torsions are restrained instead of repelled
 - Fast rotation function no longer loses float32 accuracy near zeros of the Bessel function ``j_0``
 
 Other fixes

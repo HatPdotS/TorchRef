@@ -293,12 +293,13 @@ class ModelContext(DeviceMixin):
         Whether hydrogens enter the structure-factor calculation. Restraints and the
         non-bonded term see them either way; the bulk-solvent mask never does.
     peptide_links : {"distance", "sequence"}, default "distance"
-        How the restraint build finds peptide bonds: between sequence-adjacent
-        residues whose C and N lie within 2 Å, or between every sequence-adjacent pair
-        of peptide residues whatever the coordinates say. ``"sequence"`` is what
-        :meth:`from_sequence` sets, and bridges a chain break that the numbering does
-        not show. Change it, or ``disulfides``, on a context that already has
-        restraints and they must be reset to None to rebuild.
+        How the restraint build finds the bonds along a chain: between neighbouring
+        residues whose C and N lie within 2 Å, or whose O3' and P within 2.4 Å,
+        whatever their numbers; or between every pair of peptide residues, and of
+        nucleotides, numbered consecutively, whatever the coordinates say.
+        ``"sequence"`` is what :meth:`from_sequence` sets, and bridges a chain break
+        that the numbering does not show. Change it, or ``disulfides``, on a context
+        that already has restraints and they must be reset to None to rebuild.
     disulfides : {"detect", "open"}, default "detect"
         ``"detect"`` bonds cysteines whose SG lie within 2.5 Å when the restraints are
         built. ``"open"`` bonds none: every pair of cysteine sulfurs may instead
@@ -460,7 +461,7 @@ class ModelContext(DeviceMixin):
         The atoms are the heavy atoms of each residue's monomer-library template
         (:meth:`Topology.from_sequence
         <torchref.topology.topology.Topology.from_sequence>`). Nothing about the
-        result depends on coordinates: peptide links follow the sequence and
+        result depends on coordinates: the chain links follow the sequence and
         disulfide bridges are left open, so :meth:`build_restraints` runs before any
         coordinates exist and returns the same graph afterwards.
 

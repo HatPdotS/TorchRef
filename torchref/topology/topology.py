@@ -299,15 +299,16 @@ class Topology(DeviceMixin):
 
     @property
     def is_polymer(self) -> np.ndarray:
-        """True for atoms of peptide-linked residues, shape ``(N,)``.
+        """True for atoms of residues linked into a chain, shape ``(N,)``.
 
-        A residue is polymer when a peptide link joins it to a sequence neighbour,
-        whatever its record type, so a selenomethionine written as HETATM counts.
-        Peptide links are made when the topology is connected; on a node-only topology
-        (:meth:`from_table`) no residue is polymer yet.
+        A residue is polymer when a peptide or phosphodiester link joins it to a chain
+        neighbour, whatever its record type, so a selenomethionine written as HETATM
+        counts. Those links are made when the topology is connected; on a node-only
+        topology (:meth:`from_table`) no residue is polymer yet.
         """
         per_residue = np.zeros(self.n_residues, dtype=bool)
-        per_residue[self.residues.links_of_kind("TRANS").ravel()] = True
+        for kind in ("TRANS", "p"):
+            per_residue[self.residues.links_of_kind(kind).ravel()] = True
         return per_residue[self.atoms.residue_of.cpu().numpy()]
 
     def with_hydrogens(

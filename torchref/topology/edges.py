@@ -25,11 +25,19 @@ from torchref.utils.device_mixin import DeviceMixin
 #: structure lays rows out identically, in any process. The previous storage derived
 #: this order from Python ``set`` iteration, which is string-hash-seed dependent.
 ORIGIN_ORDER: Dict[str, Tuple[str, ...]] = {
-    "bond": ("intra", "peptide", "disulfide", "link"),
-    "angle": ("intra", "peptide", "disulfide"),
-    # intra, disulfide and cbeta lead because together they are the ``all`` group the
-    # torsion target reads; adjacent origins make that group a view rather than a copy.
-    "torsion": ("intra", "disulfide", "cbeta", "phi", "psi", "omega"),
+    "bond": ("intra", "peptide", "phosphodiester", "disulfide", "link"),
+    "angle": ("intra", "peptide", "phosphodiester", "disulfide"),
+    # The first four lead because together they are the ``all`` group the torsion
+    # target reads; adjacent origins make that group a view rather than a copy.
+    "torsion": (
+        "intra",
+        "disulfide",
+        "cbeta",
+        "phosphodiester",
+        "phi",
+        "psi",
+        "omega",
+    ),
     "chiral": ("intra",),
     "plane": ("intra", "peptide"),
 }

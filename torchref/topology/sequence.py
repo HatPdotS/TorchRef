@@ -8,9 +8,9 @@ involved, so the result is the same whatever structure the sequence later folds 
 the entry point.
 
 A residue joined to its neighbours is not the free molecule its template describes. The
-atoms the peptide link removes are taken from the same ``chem_link`` modifications the
-restraint build patches the templates with (:mod:`torchref.topology.templates`), so the
-two agree on which atoms a linked residue has.
+atoms the link removes are taken from the same ``chem_link`` modifications the restraint
+build patches the templates with (:mod:`torchref.topology.templates`), so the two agree
+on which atoms a linked residue has.
 """
 
 from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
@@ -128,9 +128,11 @@ def sequence_columns(
     """Per-atom identity arrays for chains of residues, without hydrogens.
 
     Each residue contributes the heavy atoms of its monomer-library template, in
-    template order, less the ones a peptide link to a neighbour removes. Consecutive
-    residues of a chain are linked when both are peptides by their chemical-component
-    type; anything else in a chain -- waters, ions, ligands -- stands alone.
+    template order, less the ones a link to a neighbour removes. Consecutive residues
+    of a chain are linked when both are peptides, or both nucleotides, by their
+    chemical-component type; anything else in a chain -- waters, ions, ligands --
+    stands alone. A chain's first nucleotide keeps its 5' phosphate, with all three
+    terminal oxygens.
 
     Parameters
     ----------
@@ -164,8 +166,7 @@ def sequence_columns(
     Notes
     -----
     Resolving a residue outside the bundled library downloads its template on first
-    use. Nucleotides are placed but not linked: the restraint build links peptides
-    only.
+    use.
     """
     custom: Dict = {}
     for path in [cif_path] if isinstance(cif_path, str) else (cif_path or []):
@@ -175,8 +176,11 @@ def sequence_columns(
     definitions = read_mod_definitions()
     trans = modifications.get("TRANS", (None, None))
     proline = modifications.get("PTRANS", trans)
+    phosphodiester = modifications.get("p", (None, None))
 
-    def link_of(acceptor: str) -> Tuple[Optional[str], Optional[str]]:
+    def link_of(kind: str, acceptor: str) -> Tuple[Optional[str], Optional[str]]:
+        if kind == "nucleic_acid":
+            return phosphodiester
         return proline if acceptor == "PRO" else trans
 
     templates: Dict[str, Tuple[List[str], List[str]]] = {}
@@ -189,19 +193,21 @@ def sequence_columns(
         names = _residue_names(chain, sequence)
         first = start.get(chain, 1) if isinstance(start, Mapping) else start
         kinds = polymer_type(names)
-        peptide = kinds == "protein"
         for i, resname in enumerate(names):
             if resname not in templates:
                 templates[resname] = _component_atoms(resname, custom)
             removed: Set[str] = set()
-            if peptide[i]:
-                donates = i + 1 < len(names) and peptide[i + 1]
+            if kinds[i]:
+                kind = str(kinds[i])
+                donates = i + 1 < len(names) and kinds[i + 1] == kind
                 if donates:
-                    removed |= _deleted_atoms(link_of(names[i + 1])[0], definitions)
-                elif not oxt:
+                    donor, _ = link_of(kind, names[i + 1])
+                    removed |= _deleted_atoms(donor, definitions)
+                elif kind == "protein" and not oxt:
                     removed |= _deleted_atoms(trans[0], definitions)
-                if i > 0 and peptide[i - 1]:
-                    removed |= _deleted_atoms(link_of(resname)[1], definitions)
+                if i > 0 and kinds[i - 1] == kind:
+                    _, acceptor = link_of(kind, resname)
+                    removed |= _deleted_atoms(acceptor, definitions)
             for name, element in zip(*templates[resname]):
                 if element.upper() in _HYDROGENS or name in removed:
                     continue

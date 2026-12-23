@@ -26,7 +26,7 @@ from torchref.config import get_float_dtype, get_int_dtype
 ALL_MEMBERS: Dict[str, Optional[Tuple[str, ...]]] = {
     "bond": None,
     "angle": None,
-    "torsion": ("intra", "disulfide", "cbeta"),
+    "torsion": ("intra", "disulfide", "cbeta", "phosphodiester"),
 }
 
 #: Integer-valued edge properties, kept in the configured int dtype, not the float one.
