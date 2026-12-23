@@ -160,3 +160,17 @@ def test_a_sigma_named_without_its_data_column_warns(mtz_dir, caplog):
 
     _load(str(mtz_dir / "1DAW.mtz"), {"SIGF": "SIGFP"})
     assert "'SIGFP' is not applied to 'I'" in caplog.text
+
+
+@pytest.mark.unit
+def test_averaged_pairs_with_an_unlisted_name_are_read(mtz_dir, tmp_path):
+    """A merged read takes the only observed pair in the file whatever it is called."""
+    path = _rewrite(
+        mtz_dir,
+        tmp_path,
+        lambda ds: ds[["FP", "SIGFP"]]
+        .rename(columns={"FP": "F_xds", "SIGFP": "SIGF_xds"})
+        .unstack_anomalous(["F_xds", "SIGF_xds"]),
+    )
+    data = ReflectionData().load_mtz(path, anomalous=False)
+    assert data.friedel_merged is True and data.amplitude_source == "F_xds"

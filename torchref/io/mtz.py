@@ -11,6 +11,7 @@ The space group comes back as an H-M symbol **string** (``"P 21 21 21"``), not
 a SpaceGroup object; callers wrap it themselves.
 """
 
+import re
 import warnings
 from typing import TYPE_CHECKING, Optional, Tuple, Union
 
@@ -30,14 +31,19 @@ if TYPE_CHECKING:
 
 log = get_logger(__name__)
 
+# Amplitude labels that hold model values. "FC" alone, not as a prefix: "FCU" is a
+# plausible label for a measured derivative.
+_CALCULATED_NAME = re.compile(r"FC($|[_-])|FCALC|F[_-]?MODEL", re.IGNORECASE)
+
 
 class MTZReader:
     """
     Reader for MTZ files: Miller indices, amplitudes/intensities, sigmas, flags.
 
     Column selection is by priority list (``AMPLITUDE_PRIORITY`` etc.) unless
-    ``column_names`` pins it. Calculated columns such as ``FC`` or ``F-model`` are
-    read only when pinned. Populated by :meth:`read`; call the instance for
+    ``column_names`` pins it or Bijvoet pairs are read, whose data come from the
+    paired columns alone. Calculated columns such as ``FC`` or ``F-model`` are read
+    only when pinned. Populated by :meth:`read`; call the instance for
     ``(data, cell, spacegroup)``.
 
     Attributes
@@ -134,14 +140,19 @@ class MTZReader:
             has intensities, and French-Wilson does not run. ``(+)/(-)`` columns are
             pinned by their common name, ``"I"`` for ``I(+)/I(-)``.
         anomalous : bool, optional
-            None (default) stacks ``F(+)/F(-)`` (or ``I(+)/I(-)``) into Friedel pairs
-            when such columns exist and no merged F or I is pinned; True forces
-            stacking (warns if none exist); False averages pairs.
+            None (default) stacks ``I(+)/I(-)`` and ``F(+)/F(-)`` into Friedel pairs
+            when such columns exist and no merged F or I is pinned; True warns when
+            it cannot; False averages pairs. Pairs are read from the ``(+)/(-)``
+            columns alone: paired intensities come before paired amplitudes, and
+            merged columns beside them are ignored, since a merged value would give
+            both mates the same amplitude.
         """
         # A copy: pins are re-keyed by MTZ type when a file is read.
         self.column_names = dict(column_names or {})
-        # The data column anomalous stacking chose, consulted after the pins.
-        self._stacked_columns = {}
+        # The observed (+)/(-) columns by kind, "I" and "F", under their common
+        # name: stacked they are the only candidates after the pins, averaged they
+        # follow the priority lists.
+        self._paired_columns = {}
         self.anomalous = anomalous
         self.data = None
         self.cell = None
@@ -236,10 +247,9 @@ class MTZReader:
         """Stack anomalous F(+)/F(-) (or I(+)/I(-)) columns into Bijvoet pairs.
 
         One row per Friedel mate, the minus member carrying the negated Miller
-        index (centrics are not split). Records the chosen base column so the
-        priority search cannot pick a coexisting merged column such as
-        ``FMEAN`` instead; a pin in ``column_names`` still wins. On any failure
-        the merged data stand.
+        index (centrics are not split). Records the stacked data columns, the only
+        ones read unless ``column_names`` pins another. Without a pair of observed
+        columns, or on any failure, the merged data stand.
         """
         if self.anomalous is False:
             # Caller forced a merged load. If the file carries only anomalous
@@ -247,15 +257,6 @@ class MTZReader:
             # base columns so extraction can read them.
             self._merge_anomalous_columns()
             return
-        # A pinned merged column means merged data: stacking would replace it with
-        # the Bijvoet pairs of whatever (+)/(-) columns sit beside it.
-        if self.anomalous is None and any(
-            self.column_names.get(key) in self.mtz_data.columns
-            and not self.column_names[key].endswith(("(+)", "(-)"))
-            for key in ("F", "I")
-        ):
-            return
-
         cols = list(self.mtz_data.columns)
         plus_cols = [c for c in cols if c.endswith("(+)")]
         minus_cols = [c for c in cols if c.endswith("(-)")]
@@ -273,7 +274,24 @@ class MTZReader:
         plus_map = {c[:-3]: c for c in plus_cols}
         minus_map = {c[:-3]: c for c in minus_cols}
         bases = [b for b in plus_map if b in minus_map]
-        if not bases:
+        paired = self._observed_pairs(bases)
+        if not paired and not set(bases) & set(self.column_names.values()):
+            return  # calculated values only, and none requested
+        # A pinned merged column means merged data: stacking would give both mates
+        # its one value.
+        merged_pins = [
+            self.column_names[key]
+            for key in ("F", "I")
+            if self.column_names.get(key) in cols
+            and not self.column_names[key].endswith(("(+)", "(-)"))
+            and not (self.anomalous is True and self.column_names[key] in bases)
+        ]
+        if merged_pins:
+            if self.anomalous is True:
+                log.warning(
+                    f"anomalous=True requested but '{merged_pins[0]}' is a merged "
+                    "column; loading merged."
+                )
             return
 
         plus_labels = [plus_map[b] for b in bases]
@@ -298,22 +316,28 @@ class MTZReader:
 
         self.mtz_data = stacked
         self.friedel_merged = False
-
-        # Choose the stacked data column so extraction uses it (and not a coexisting
-        # merged column via the priority search). Prefer intensities so French-Wilson
-        # runs per Bijvoet member. The matching sigma is auto-discovered by
-        # _extract_amplitudes_and_intensities. A pin of either kind wins.
-        intensity_bases = [b for b in bases if "Intensity" in str(stacked.dtypes[b])]
-        amplitude_bases = [b for b in bases if "SFAmplitude" in str(stacked.dtypes[b])]
-        if intensity_bases:
-            self._stacked_columns["I"] = intensity_bases[0]
-        elif amplitude_bases:
-            self._stacked_columns["F"] = amplitude_bases[0]
+        self._paired_columns = paired
 
         log.info(
             f"   Detected anomalous data; stacked Bijvoet pairs "
-                f"({len(self.mtz_data)} reflections, friedel_merged=False)."
-            )
+            f"({', '.join(bases)}; {len(self.mtz_data)} reflections, "
+            f"friedel_merged=False). Merged data columns are not used."
+        )
+
+    def _observed_pairs(self, bases: list) -> dict:
+        """First observed intensity and amplitude pair among ``bases``, by kind.
+
+        ``bases`` are the common names of the file's (+)/(-) columns. Keys are
+        ``"I"`` and ``"F"``, each present only when the file has such a pair.
+        """
+        paired = {}
+        for kind, types in (("I", "JK"), ("F", "FG")):
+            for base in bases:
+                mtztype = getattr(self.mtz_data.dtypes[f"{base}(+)"], "mtztype", "")
+                if mtztype in types and not _CALCULATED_NAME.match(base):
+                    paired[kind] = base
+                    break
+        return paired
 
     def _merge_anomalous_columns(self) -> None:
         """Average F(+)/F(-) (and sigmas) into merged base columns (anomalous=False).
@@ -328,6 +352,7 @@ class MTZReader:
         bases = [b for b in plus_map if b in minus_map]
         if not bases:
             return
+        self._paired_columns = self._observed_pairs(bases)
 
         ds = self.mtz_data
         dropped = []
@@ -380,55 +405,47 @@ class MTZReader:
             raise ValueError("No data loaded. Call read() first.")
         return self.data, self.cell, self.spacegroup
 
-    def _extract_amplitudes_and_intensities(self) -> None:
-        """Extract amplitude and intensity data with priority ordering.
+    def _data_column(self, kind: str) -> Optional[str]:
+        """The column to read as ``kind``, ``"I"`` or ``"F"``, or None.
 
-        If ``column_names`` were provided at init, those columns are used
-        directly instead of the priority-based search. The ``"F"`` / ``"I"``
-        keys override the amplitude / intensity column, and the ``"SIGF"`` /
-        ``"SIGI"`` keys override their associated sigma columns (otherwise the
-        sigma column is auto-discovered). A pin of one kind turns off the
-        search for the other. Without a pin of its kind, the column anomalous
-        stacking chose replaces the search.
+        A pin decides: one of the other kind means this kind is not read. Next
+        come the stacked Bijvoet pairs, which exclude every merged column, and
+        only for merged data the priority list.
+        """
+        if kind in self.column_names:
+            return self.column_names[kind]
+        if {"F", "I"} & set(self.column_names):
+            return None
+        if not self.friedel_merged:
+            return self._paired_columns.get(kind)
+        if kind == "I":
+            priority, type_names = self.INTENSITY_PRIORITY, ("Intensity", "J")
+        else:
+            priority, type_names = self.AMPLITUDE_PRIORITY, ("SFAmplitude", "F")
+        for col in priority:
+            if col in self.mtz_data.columns:
+                dtype = str(self.mtz_data.dtypes[col])
+                if any(name in dtype for name in type_names):
+                    return col
+        return None
+
+    def _extract_amplitudes_and_intensities(self) -> None:
+        """Extract the columns :meth:`_data_column` chooses, and their sigmas.
+
+        The ``"SIGF"`` / ``"SIGI"`` pins override the sigma column, which is
+        otherwise found by name. Averaged pairs whose name is on no priority list
+        are read when nothing else is observed.
 
         Raises
         ------
         ValueError
             If the file has no column recognised as observed data.
         """
-        available_cols = set(self.mtz_data.columns)
-
-        # --- Explicit column names override priority search ---
-        if "I" in self.column_names:
-            intensity_col = self.column_names["I"]
-        elif "F" in self.column_names:
-            intensity_col = None
-        elif "I" in self._stacked_columns:
-            intensity_col = self._stacked_columns["I"]
-        else:
-            intensity_col = None
-            for col in self.INTENSITY_PRIORITY:
-                if col in available_cols:
-                    dtype = str(self.mtz_data.dtypes[col])
-                    if "Intensity" in dtype or "J" in dtype:
-                        intensity_col = col
-                        break
-
-        if "F" in self.column_names:
-            amplitude_col = self.column_names["F"]
-        elif "I" in self.column_names:
-            amplitude_col = None
-        elif "F" in self._stacked_columns:
-            amplitude_col = self._stacked_columns["F"]
-        else:
-            amplitude_col = None
-            for col in self.AMPLITUDE_PRIORITY:
-                if col in available_cols:
-                    dtype = str(self.mtz_data.dtypes[col])
-                    if "SFAmplitude" in dtype or "F" in dtype:
-                        amplitude_col = col
-                        break
-
+        intensity_col = self._data_column("I")
+        amplitude_col = self._data_column("F")
+        if intensity_col is None and amplitude_col is None:
+            intensity_col = self._paired_columns.get("I")
+            amplitude_col = self._paired_columns.get("F")
         if intensity_col is None and amplitude_col is None:
             raise ValueError(
                 "No observed amplitude or intensity column recognised in MTZ. "

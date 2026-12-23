@@ -1159,8 +1159,10 @@ class ReflectionData(CrystalDataset, DebugMixin):
         anomalous : bool, optional
             Anomalous (Bijvoet) handling. If None (default), ``F(+)/F(-)`` (or
             ``I(+)/I(-)``) columns are loaded as explicit Friedel pairs when
-            present, unless ``column_names`` pins a merged F or I. True forces
-            this; False forces a merged load even when anomalous columns are present.
+            present, unless ``column_names`` pins a merged F or I. The pairs then
+            come from those columns alone, intensities before amplitudes, and merged
+            columns in the file are ignored. True warns when there are no pairs to
+            read; False forces a merged load even when anomalous columns are present.
 
         Returns
         -------
@@ -1230,8 +1232,9 @@ class ReflectionData(CrystalDataset, DebugMixin):
         anomalous : bool, optional
             Anomalous (Bijvoet) handling. If None (default), ``pdbx_F_plus/minus``
             (or ``I``) columns are auto-detected and loaded as explicit Friedel
-            pairs when present (anomalous preferred). True forces this; False
-            forces a merged load (Bijvoet mates averaged) even when present.
+            pairs when present, from those columns alone: intensities before
+            amplitudes, merged columns ignored. True warns when there are no pairs;
+            False forces a merged load (Bijvoet mates averaged) even when present.
 
         Returns
         -------
