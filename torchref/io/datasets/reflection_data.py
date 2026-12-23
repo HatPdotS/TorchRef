@@ -1963,6 +1963,24 @@ class ReflectionData(CrystalDataset, DebugMixin):
             device=self.device, dtype=torch.bool
         )
 
+    def _resolve_fcalc_for_write(
+        self,
+        fcalc: Optional[torch.Tensor],
+        model_ft: Optional["ModelFT"],
+    ) -> Optional[torch.Tensor]:
+        # One fallback for both layouts, so ``fcalc`` means the same thing
+        # whether the caller supplied it or it was derived here. cached=False
+        # keeps a no-grad write from leaving a detached tensor in the model's
+        # forward cache.
+        if fcalc is None and model_ft is not None:
+            fcalc = self.structure_factors(model_ft, cached=False)
+        if fcalc is not None and fcalc.shape[0] != len(self.hkl):
+            raise ValueError(
+                f"fcalc has {fcalc.shape[0]} rows but this dataset has "
+                f"{len(self.hkl)}; it must be row-aligned with hkl."
+            )
+        return fcalc
+
     def write_mtz(
         self,
         fname: str,
@@ -1995,18 +2013,43 @@ class ReflectionData(CrystalDataset, DebugMixin):
         ValueError
             If ``fcalc`` is not row-aligned with :attr:`~.CrystalDataset.hkl`.
         """
-        # One fallback for both layouts, so ``fcalc`` means the same thing
-        # whether the caller supplied it or it was derived here. cached=False
-        # keeps a no-grad write from leaving a detached tensor in the model's
-        # forward cache.
-        if fcalc is None and model_ft is not None:
-            fcalc = self.structure_factors(model_ft, cached=False)
-        if fcalc is not None and fcalc.shape[0] != len(self.hkl):
-            raise ValueError(
-                f"fcalc has {fcalc.shape[0]} rows but this dataset has "
-                f"{len(self.hkl)}; it must be row-aligned with hkl."
-            )
+        fcalc = self._resolve_fcalc_for_write(fcalc, model_ft)
         mtz.write_reflections(self, fname, fcalc=fcalc, anomalous=anomalous)
+
+    def write_cif(
+        self,
+        fname: str,
+        fcalc: Optional[torch.Tensor] = None,
+        model_ft: Optional["ModelFT"] = None,
+        anomalous: Optional[bool] = None,
+    ) -> None:
+        """Write this dataset, and optionally a model's map coefficients, to SF-mmCIF.
+
+        A thin wrapper over :func:`torchref.io.cif.write_reflections`, which
+        documents the PDBx ``_refln`` tags and layouts.
+
+        Parameters
+        ----------
+        fname : str
+            Output SF-mmCIF filename.
+        fcalc : torch.Tensor, optional
+            Complex structure factors of shape (N,), row-aligned with
+            :attr:`~.CrystalDataset.hkl` in the canonical-ASU convention (as returned by
+            :meth:`structure_factors`) and on the scale of ``F``. Adds model
+            and 2Fo-Fc / Fo-Fc columns.
+        model_ft : ModelFT, optional
+            Used to compute ``fcalc`` when it is not given.
+        anomalous : bool, optional
+            Anomalous ``pdbx_F_plus``/``pdbx_F_minus`` layout; default when the
+            data hold Bijvoet pairs (``friedel_merged`` False).
+
+        Raises
+        ------
+        ValueError
+            If ``fcalc`` is not row-aligned with :attr:`~.CrystalDataset.hkl`.
+        """
+        fcalc = self._resolve_fcalc_for_write(fcalc, model_ft)
+        cif.write_reflections(self, fname, fcalc=fcalc, anomalous=anomalous)
 
     @property
     def centric(self):

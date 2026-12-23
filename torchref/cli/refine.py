@@ -412,12 +412,15 @@ Loss weights:
     # Save refined structure(s) with metadata
     outputs = write_refinement_outputs(refinement, outdir, args)
 
-    # Save refined structure factors
+    # Save refined structure factors (MTZ and SF-mmCIF)
     output_mtz = outdir / "refined.mtz"
+    output_sf_cif = outdir / "refined-sf.cif"
     refinement.write_out_mtz(str(output_mtz))
+    refinement.write_out_sf_cif(str(output_sf_cif))
 
     if args.verbose > 0:
-        print(f"  Refined structure factors: {output_mtz}")
+        print(f"  Refined structure factors (MTZ): {output_mtz}")
+        print(f"  Refined structure factors (mmCIF): {output_sf_cif}")
         sys.stdout.flush()
 
     # Save refinement history as JSON
@@ -519,8 +522,9 @@ Loss weights:
         for fmt in ("pdb", "cif"):
             if outputs.get(fmt) is not None:
                 print(f"  - {outputs[fmt]}")
-        if (outdir / "refined.mtz").exists():
-            print(f"  - {outdir / 'refined.mtz'}")
+        for sf_name in ("refined.mtz", "refined-sf.cif"):
+            if (outdir / sf_name).exists():
+                print(f"  - {outdir / sf_name}")
         print(f"  - {output_json}")
         print("\nRefinement completed successfully!")
         sys.stdout.flush()

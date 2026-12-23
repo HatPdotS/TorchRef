@@ -25,6 +25,7 @@ New features
 - Geometry loss for a batch of conformers (``batched_geometry_nll``)
 - ``LossState.maintenance`` runs the between-step hooks for custom refinement loops
 - Symmetry contacts (``torchref.topology.contacts``) and map peaks (``torchref.base.fourier.peaks``)
+- Structure-factor mmCIF writing (``ReflectionData.write_cif``, ``cif.write_reflections``, ``BaseRefinement.write_out_sf_cif``); ``torchref.refine`` now writes ``refined-sf.cif`` alongside ``refined.mtz``
 
 Performance
 ~~~~~~~~~~~
