@@ -775,10 +775,10 @@ class ModelFT(CachedForwardMixin, Model):
         place (:attr:`~torchref.model.picking.WaterPicks.multiplicity`), since the
         structure factors sum over all of them -- and the mean B of the model's
         non-water, non-hydrogen atoms (phenix.refine's choice for new waters). They go
-        in through :meth:`~torchref.model.model.Model.add_atoms`: the context's hydrogen policy
-        applies to them, and everything sized to the atom table is replaced, so an
-        optimizer or ``LossState`` over this model is stale afterwards. For a
-        solvated copy, call it on :meth:`copy`.
+        in through :meth:`~torchref.model.model.Model.add_atoms`: the context's
+        hydrogen policy applies to them, and everything sized to the atom table is
+        replaced, so an optimizer or ``LossState`` over this model is stale afterwards.
+        For a solvated copy, call it on :meth:`copy`.
 
         Parameters
         ----------
