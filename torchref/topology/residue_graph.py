@@ -25,7 +25,7 @@ WATER_RESNAMES = frozenset(
 #: SG-SG separation below which two cysteines are taken to be disulfide-bonded.
 DISULFIDE_MAX_DISTANCE = 2.5
 
-#: C(i)-N(i+1) separation below which sequence-adjacent residues are peptide-bonded:
+#: C(i)-N(i+1) separation below which neighbouring residues are peptide-bonded:
 #: the 1.33 Å bond with a 50% margin, the margin gemmi's polymer connectivity uses.
 PEPTIDE_MAX_DISTANCE = 2.0
 
@@ -281,28 +281,77 @@ def polymer_type(resname: Sequence[str]) -> np.ndarray:
     return types[inverse]
 
 
+def _chain_links(
+    nodes: Dict[str, np.ndarray],
+    donor_rows: Sequence[Sequence[int]],
+    acceptor_rows: Sequence[Sequence[int]],
+    xyz: Optional[torch.Tensor],
+    max_distance: float,
+    kind: str,
+) -> List[Tuple[int, int]]:
+    """Pairs of neighbours in a chain joined from a donor atom to an acceptor atom.
+
+    The rules are those :func:`find_peptide_links` documents. ``kind`` is the
+    :func:`polymer_type` both residues need when ``xyz`` is None.
+    """
+    coords = None if xyz is None else xyz.detach().cpu().numpy()
+    is_kind = None if xyz is not None else polymer_type(nodes["resname"]) == kind
+    by_chain: Dict[str, List[int]] = {}
+    for i in range(len(nodes["chain"])):
+        by_chain.setdefault(str(nodes["chain"][i]), []).append(i)
+
+    pairs = []
+    for members in by_chain.values():
+        ordered = sorted(
+            members, key=lambda i: (int(nodes["resseq"][i]), str(nodes["icode"][i]))
+        )
+        neighbours = [
+            (a, b)
+            for a, b in zip(ordered, ordered[1:])
+            if int(nodes["resseq"][b]) - int(nodes["resseq"][a]) in (0, 1)
+        ]
+        if coords is not None:
+            neighbours = dict.fromkeys(neighbours + list(zip(members, members[1:])))
+        for a, b in neighbours:
+            if len(donor_rows[a]) == 0 or len(acceptor_rows[b]) == 0:
+                continue
+            if coords is None:
+                if is_kind[a] and is_kind[b]:
+                    pairs.append((a, b))
+                continue
+            gap = (
+                coords[np.asarray(donor_rows[a])][:, None]
+                - coords[np.asarray(acceptor_rows[b])]
+            )
+            if np.linalg.norm(gap, axis=-1).min() < max_distance:
+                pairs.append((a, b))
+    return pairs
+
+
 def find_peptide_links(
     nodes: Dict[str, np.ndarray],
     c_rows: Sequence[Sequence[int]],
     n_rows: Sequence[Sequence[int]],
     xyz: Optional[torch.Tensor],
 ) -> List[Tuple[int, int]]:
-    """Sequence-adjacent residue pairs carrying a C-N peptide bond.
-
-    Two residues are sequence-adjacent when they are neighbours in their chain's
-    ``(resseq, icode)`` ordering **and** either share a ``resseq`` -- an insertion-code
-    step such as 100 to 100A -- or differ by exactly one: residues 49 and 56 are
-    neighbours in the ordering but not in the sequence.
+    """Neighbouring residue pairs of a chain carrying a C-N peptide bond.
 
     With coordinates, the pair carries the bond when a ``C`` of the first lies within
     :data:`PEPTIDE_MAX_DISTANCE` of an ``N`` of the second, whatever either residue's
-    record type. The distance is what stops a chain break numbered consecutively being
-    bridged, and an amino-acid-like ligand numbered next to a chain end being linked.
+    record type. Candidates are the residues next to each other in the file, whatever
+    their numbers, so a numbering that skips or runs its insertion codes backwards
+    (thrombin's 1H to 1A) keeps its bonds; and those next to each other in the
+    numbering, for a modified residue filed apart from its chain. The distance is what
+    leaves a chain break open, and an amino-acid-like ligand or a water filed after
+    the chain unlinked.
 
-    Without coordinates the sequence decides: the pair carries the bond when both
-    residues are peptides by their chemical-component type
-    (:func:`polymer_type`), so the result cannot change with the quality of a set
-    of coordinates. A chain break then has to show in the numbering.
+    Without coordinates the numbering decides: residues are neighbours when they
+    follow each other in their chain's ``(resseq, icode)`` ordering **and** either
+    share a ``resseq`` -- an insertion-code step such as 100 to 100A -- or differ by
+    exactly one. The pair carries the bond when both residues are peptides by their
+    chemical-component type (:func:`polymer_type`), so the result cannot change with
+    the quality of a set of coordinates. A chain break then has to show in the
+    numbering.
 
     Parameters
     ----------
@@ -319,31 +368,7 @@ def find_peptide_links(
     list of tuple of int
         ``(residue donating C, residue donating N)`` pairs.
     """
-    coords = None if xyz is None else xyz.detach().cpu().numpy()
-    is_peptide = (
-        None if xyz is not None else polymer_type(nodes["resname"]) == "protein"
-    )
-    by_chain: Dict[str, List[int]] = {}
-    for i in range(len(nodes["chain"])):
-        by_chain.setdefault(str(nodes["chain"][i]), []).append(i)
-
-    pairs = []
-    for members in by_chain.values():
-        ordered = sorted(
-            members, key=lambda i: (int(nodes["resseq"][i]), str(nodes["icode"][i]))
-        )
-        for a, b in zip(ordered, ordered[1:]):
-            step = int(nodes["resseq"][b]) - int(nodes["resseq"][a])
-            if step not in (0, 1) or len(c_rows[a]) == 0 or len(n_rows[b]) == 0:
-                continue
-            if coords is None:
-                if is_peptide[a] and is_peptide[b]:
-                    pairs.append((a, b))
-                continue
-            gap = coords[np.asarray(c_rows[a])][:, None] - coords[np.asarray(n_rows[b])]
-            if np.linalg.norm(gap, axis=-1).min() < PEPTIDE_MAX_DISTANCE:
-                pairs.append((a, b))
-    return pairs
+    return _chain_links(nodes, c_rows, n_rows, xyz, PEPTIDE_MAX_DISTANCE, "protein")
 
 
 def find_disulfide_links(

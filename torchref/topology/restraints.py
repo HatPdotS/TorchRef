@@ -83,8 +83,9 @@ class Restraints(DeviceMixin, DebugMixin, Module):
         only, for a caller that needs the topology and nothing else, such as hydrogen
         planning; the pair search is the largest part of a build.
     peptide_links : {"distance", "sequence"}, default "distance"
-        Bond sequence-adjacent residues whose C and N lie within 2 Å, or every
-        sequence-adjacent pair of peptide residues whatever their separation.
+        Bond neighbouring residues of a chain whose C and N lie within 2 Å,
+        whatever their numbers, or every pair of peptide residues numbered
+        consecutively, whatever their separation.
     disulfides : {"detect", "open"}, default "detect"
         Bond cysteines whose SG lie within 2.5 Å, or bond none and instead let every
         pair of cysteine sulfurs approach to the disulfide bond length without

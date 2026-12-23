@@ -35,16 +35,18 @@ Restraints Without Coordinates
 ------------------------------
 
 A model read from a file has its connectivity completed from its coordinates:
-sequence neighbours are peptide-bonded when their C and N lie within 2 Å, and two
-cysteines are bridged when their SG lie within 2.5 Å. That is right for a deposited
-structure and wrong for coordinates that are not yet trustworthy -- a sample from a
-structure generator, a prediction before refinement -- where a stretched bond would
-silently drop its restraints. Two settings on the context take both decisions away
-from the coordinates:
+neighbouring residues of a chain are peptide-bonded when their C and N lie
+within 2 Å, whatever their numbers, and two cysteines are bridged when their SG
+lie within 2.5 Å. That is right for a deposited structure and wrong for
+coordinates that are not yet trustworthy -- a sample from a structure generator,
+a prediction before refinement -- where a stretched bond would silently drop its
+restraints. Two settings on the context take both decisions away from the
+coordinates:
 
 ``peptide_links="sequence"``
-    Every pair of sequence-adjacent peptide residues is bonded. A chain break has
-    to show in the residue numbering.
+    Every pair of consecutively numbered peptide residues is bonded. A chain break
+    has to show in the residue numbering, and nothing else may: a gap in the numbers
+    is read as a break.
 
 ``disulfides="open"``
     No cysteines are bonded. Instead every pair of cysteine sulfurs may approach to

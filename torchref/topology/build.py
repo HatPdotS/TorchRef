@@ -7,7 +7,7 @@ edges. Intra-residue edges are matched template by template through the matchers
 found by SG-SG distance, and ``LINK`` records are resolved by residue identity. Every
 edge index is an atom row of the topology.
 
-Coordinates are read for what the identity leaves undecided: which sequence neighbours
+Coordinates are read for what the identity leaves undecided: which chain neighbours
 are bonded, which cysteines are bridged, each sugar's pucker, each proline's cis or
 trans, each C-alpha's hand. ``peptide_links="sequence"`` and ``disulfides="open"`` take
 the first two decisions away from them, and the build then runs without coordinates at
@@ -1017,8 +1017,8 @@ def build_topology_with_values(
     device : torch.device, optional
         Where to place the edge blocks.
     peptide_links : {"distance", "sequence"}, default "distance"
-        ``"sequence"`` bonds every pair of sequence-adjacent peptide residues without
-        looking at their separation; see
+        ``"sequence"`` bonds every pair of consecutively numbered peptide residues
+        without looking at their separation; see
         :func:`~torchref.topology.residue_graph.find_peptide_links`.
     disulfides : {"detect", "open"}, default "detect"
         ``"open"`` builds no disulfide edges, whatever the SG-SG distances.

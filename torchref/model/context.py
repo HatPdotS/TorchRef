@@ -293,12 +293,12 @@ class ModelContext(DeviceMixin):
         Whether hydrogens enter the structure-factor calculation. Restraints and the
         non-bonded term see them either way; the bulk-solvent mask never does.
     peptide_links : {"distance", "sequence"}, default "distance"
-        How the restraint build finds peptide bonds: between sequence-adjacent
-        residues whose C and N lie within 2 Å, or between every sequence-adjacent pair
-        of peptide residues whatever the coordinates say. ``"sequence"`` is what
-        :meth:`from_sequence` sets, and bridges a chain break that the numbering does
-        not show. Change it, or ``disulfides``, on a context that already has
-        restraints and they must be reset to None to rebuild.
+        How the restraint build finds peptide bonds: between neighbouring residues of
+        a chain whose C and N lie within 2 Å, whatever their numbers, or between every
+        pair of peptide residues numbered consecutively, whatever the coordinates say.
+        ``"sequence"`` is what :meth:`from_sequence` sets, and bridges a chain break
+        that the numbering does not show. Change it, or ``disulfides``, on a context
+        that already has restraints and they must be reset to None to rebuild.
     disulfides : {"detect", "open"}, default "detect"
         ``"detect"`` bonds cysteines whose SG lie within 2.5 Å when the restraints are
         built. ``"open"`` bonds none: every pair of cysteine sulfurs may instead
