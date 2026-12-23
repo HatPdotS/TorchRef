@@ -1825,8 +1825,9 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
         The new atoms are isotropic. One naming an existing residue joins it, the
         others follow the current atoms (see
         :meth:`Topology.with_atoms <torchref.topology.topology.Topology.with_atoms>`),
-        and the context's hydrogen policy then applies as it does at load: ``"add"``
-        generates the hydrogens the new atoms lack, ``"strip"`` drops any they bring.
+        and the context's hydrogen policy then applies to them: ``"add"`` generates the
+        hydrogens missing from the residues the new atoms are in, and only those,
+        ``"strip"`` drops any the new atoms bring.
         See :meth:`remove_atoms` for what an atom-set change replaces.
 
         Parameters
@@ -1930,7 +1931,7 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
             raise ValueError("The selection matches every atom of the model.")
         topology, kept = self.ctx.topology.without_atoms(remove)
         values = self._current_values().gather(kept)
-        self._replace_atoms(topology, values, kept, complete_hydrogens=False)
+        self._replace_atoms(topology, values, kept)
         log.info(f"Removed {n_removed} atoms ({self.n_atoms} left)")
         return self
 
@@ -1957,7 +1958,6 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
         topology,
         values: AtomValues,
         origin: np.ndarray,
-        complete_hydrogens: bool = True,
     ) -> None:
         """Install a new atom set on this model, keeping the model and its context.
 
@@ -1969,9 +1969,8 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
             Its values, row-aligned with ``topology``.
         origin : numpy.ndarray
             Current row of each new atom, shape ``(N_new,)``; -1 for an atom the
-            model does not have yet. Refinable-set membership follows it.
-        complete_hydrogens : bool, default True
-            See :meth:`ModelContext.replace_atoms`.
+            model does not have yet. Refinable-set membership follows it, and a
+            hydrogen generated here takes its parent's.
         """
         sets = {
             target: getattr(self, f"{target}_mask").detach().cpu().numpy()
@@ -1984,16 +1983,26 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
             and not bool(getattr(self, target).refinable_mask.any())
             for target in self.PARAM_TYPES
         }
+        was_aniso = self.aniso_flag.detach().cpu().numpy()
+        origin = np.asarray(origin, dtype=np.int64)
         values, rows = self.ctx.replace_atoms(
-            topology, values, self.dtype_float, complete_hydrogens=complete_hydrogens
+            topology, values, self.dtype_float, added=origin < 0
         )
         self._install_parameters(values)
 
-        origin = np.asarray(origin, dtype=np.int64)[rows]
+        origin = origin[rows]
         carried = origin >= 0
+        # A generated hydrogen is isotropic whatever its parent is. On an anisotropic
+        # parent its B is refined if the parent's U is, and its U never.
+        demoted = carried & ~values.aniso
+        demoted[carried] &= was_aniso[origin[carried]]
         for target in self.PARAM_TYPES:
             mask = getattr(self, f"{target}_mask").detach().cpu().numpy().copy()
             mask[carried] = sets[target][origin[carried]]
+            if target == "adp":
+                mask[demoted] = sets["u"][origin[demoted]]
+            elif target == "u":
+                mask[demoted] = False
             setattr(
                 self,
                 f"{target}_mask",

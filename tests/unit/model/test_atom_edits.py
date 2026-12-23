@@ -161,6 +161,66 @@ def test_added_atoms_get_the_contexts_hydrogen_policy(sample_structure_pair):
     assert stripped.n_atoms == n + 1
 
 
+def _hydrogen_rows(model, residues):
+    return model.get_selection_mask(f"element H and resseq {residues}")
+
+
+def test_added_atoms_bring_back_no_hydrogens_of_other_residues(sample_structure_pair):
+    """Under ``hydrogens="add"`` an addition completes the residues the new atoms are
+    in: a water brings its own two hydrogens and an atom joining a stripped residue
+    that residue's, while hydrogens removed anywhere else stay removed."""
+    model = ModelFT(hydrogens="add").load_cif(str(sample_structure_pair["model"]))
+    in_residue_19 = int(_hydrogen_rows(model, "19").sum())
+    model.remove_atoms("element H and resseq 10:60")
+    n = model.n_atoms
+
+    model.add_atoms({k: v[:1] for k, v in WATERS.items()}, WATER_XYZ[:1], b=25.0)
+    assert model.n_atoms == n + 3
+    assert not _hydrogen_rows(model, "10:60").any()
+
+    extra = {
+        "name": ["OX9"],
+        "element": ["O"],
+        "chain": ["A"],
+        "resseq": [19],
+        "resname": ["ARG"],
+    }
+    model.add_atoms(extra, WATER_XYZ[1:], b=25.0)
+    assert int(_hydrogen_rows(model, "19").sum()) == in_residue_19
+    assert int(_hydrogen_rows(model, "10:60").sum()) == in_residue_19
+
+
+def test_hydrogens_generated_on_anisotropic_parents_refine_an_isotropic_b(
+    sample_structure_pair,
+):
+    """A generated hydrogen is isotropic on any parent, so its B is refinable through
+    ``adp`` and never through ``u``; it is fixed when the parent's U is."""
+    model = ModelFT(hydrogens="add").load_cif(str(sample_structure_pair["model"]))
+    model.set_adp_mode("anisotropic")
+    model.freeze_selection("resseq 20", targets="u")
+    model.remove_atoms("element H and (resseq 19 or resseq 20)")
+    assert model.aniso_flag[model.get_selection_mask("resseq 19:20")].all()
+    resname = {}
+    for row in model.ctx.topology.atoms.residue_of.unique().tolist():
+        residue = model.ctx.topology.residues
+        resname[int(residue.resseq[row])] = str(residue.resname[row])
+    extra = {
+        "name": ["OX9", "OX9"],
+        "element": ["O", "O"],
+        "chain": ["A", "A"],
+        "resseq": [19, 20],
+        "resname": [resname[19], resname[20]],
+    }
+    model.add_atoms(extra, WATER_XYZ, b=25.0)
+
+    refined, held = _hydrogen_rows(model, "19"), _hydrogen_rows(model, "20")
+    assert refined.any() and held.any()
+    assert not model.aniso_flag[refined | held].any()
+    assert model.adp_mask[refined].all() and not model.adp_mask[held].any()
+    assert not model.u_mask[refined | held].any()
+    assert torch.equal(model.adp.refinable_mask, model.adp_mask)
+
+
 def test_atom_edits_refuse_collapsed_parametrizations(model):
     """With the coordinates collapsed onto rigid bodies there is no per-atom wrapper to
     rebuild from, so the edit is refused until they are restored."""
