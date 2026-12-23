@@ -72,6 +72,8 @@ and a ``refinement_history.json`` log.
 * ``--wavelength`` Å, the wavelength the data were collected at. Given, the model
   includes anomalous f'/f'' and reads F(+)/F(-) as Bijvoet pairs; without it (or
   with ``0``) there is no anomalous scattering and the read is Friedel-merged
+* ``-csf`` / ``-csig`` the MTZ columns to read as observed data and its sigma, when
+  the automatic choice is not the one wanted; a name the file lacks is an error
 * ``--twin-law`` refine as a two-domain twin under this reciprocal-space law
   (``-h,-k,l`` may be given as it stands); without ``--xray-mode`` the mode becomes
   ``ml_i_twin``. ``--twin-fraction`` sets ``a``, ``--refine-twin-fraction`` estimates

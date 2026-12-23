@@ -1165,6 +1165,11 @@ class ReflectionData(CrystalDataset, DebugMixin):
         -------
         ReflectionData
             Self, for method chaining.
+
+        Raises
+        ------
+        ValueError
+            If a column in ``column_names`` is not in the file.
         """
         # gemmi's readers take a str, so coerce here rather than fail deep
         # inside gemmi with an argument-type error.

@@ -133,7 +133,8 @@ class MTZReader:
             naming an amplitude (F or G) an ``"F"`` pin, with the sigma pin
             following. Pinning one kind of data turns off the search for the
             other, so ``{"F": "FP"}`` loads amplitudes even when the file also
-            has intensities, and French-Wilson does not run.
+            has intensities, and French-Wilson does not run. ``(+)/(-)`` columns are
+            pinned by their common name, ``"I"`` for ``I(+)/I(-)``.
         anomalous : bool, optional
             None (default) stacks ``F(+)/F(-)`` (or ``I(+)/I(-)``) into Friedel pairs
             when such columns exist and no merged F or I is pinned; True forces
@@ -171,8 +172,9 @@ class MTZReader:
         log.debug(f"Reading MTZ file: {filepath}")
 
         self.mtz_data = rs.read_mtz(filepath)
-        self._key_pins_by_type()
         self._maybe_stack_anomalous()
+        self._check_pins_exist()
+        self._key_pins_by_type()
         self.cell = np.array(
             [
                 self.mtz_data.cell.a,
@@ -196,13 +198,28 @@ class MTZReader:
 
         return self
 
+    def _check_pins_exist(self) -> None:
+        """Raise ValueError if ``column_names`` pins a column that cannot be read."""
+        available = list(self.mtz_data.columns)
+        for key, column in self.column_names.items():
+            if column in available:
+                continue
+            hint = ""
+            if str(column).endswith(("(+)", "(-)")):
+                hint = (
+                    " (+)/(-) columns are read together; name them without the suffix."
+                )
+            raise ValueError(
+                f"Column '{column}' requested as {key} not found in MTZ.{hint} "
+                f"Available: {available}"
+            )
+
     def _key_pins_by_type(self) -> None:
         """Re-key a pinned data column (and its sigma) by the column's MTZ type.
 
         Intensities are types J and K, amplitudes F and G; a pin under the
         other family's key moves to the right one unless that key is pinned
-        too. Pins naming a column the file lacks are left for extraction to
-        report.
+        too.
         """
         pins = self.column_names
         for key, sigma, other, other_sigma, types in (
@@ -210,7 +227,7 @@ class MTZReader:
             ("I", "SIGI", "F", "SIGF", "FG"),
         ):
             column = pins.get(key)
-            if column not in self.mtz_data.columns or other in pins:
+            if column is None or other in pins:
                 continue
             if getattr(self.mtz_data.dtypes[column], "mtztype", "") in types:
                 pins[other] = pins.pop(key)
@@ -381,11 +398,6 @@ class MTZReader:
         # --- Explicit column names override priority search ---
         if "I" in self.column_names:
             intensity_col = self.column_names["I"]
-            if intensity_col not in available_cols:
-                raise ValueError(
-                    f"Intensity column '{intensity_col}' not found in MTZ. "
-                    f"Available: {sorted(available_cols)}"
-                )
         elif "F" in self.column_names:
             intensity_col = None
         elif "I" in self._stacked_columns:
@@ -401,11 +413,6 @@ class MTZReader:
 
         if "F" in self.column_names:
             amplitude_col = self.column_names["F"]
-            if amplitude_col not in available_cols:
-                raise ValueError(
-                    f"Amplitude column '{amplitude_col}' not found in MTZ. "
-                    f"Available: {sorted(available_cols)}"
-                )
         elif "I" in self.column_names:
             amplitude_col = None
         elif "F" in self._stacked_columns:
@@ -425,11 +432,8 @@ class MTZReader:
             self.data["I_col"] = intensity_col
             if "SIGI" in self.column_names:
                 scol = self.column_names["SIGI"]
-                if scol in available_cols:
-                    self.data["SIGI"] = (
-                        self.mtz_data[scol].to_numpy().astype(np.float32)
-                    )
-                    self.data["SIGI_col"] = scol
+                self.data["SIGI"] = self.mtz_data[scol].to_numpy().astype(np.float32)
+                self.data["SIGI_col"] = scol
             else:
                 sigma_col = self._find_sigma_column(intensity_col, is_intensity=True)
                 if sigma_col:
@@ -444,11 +448,8 @@ class MTZReader:
             self.data["F_col"] = amplitude_col
             if "SIGF" in self.column_names:
                 scol = self.column_names["SIGF"]
-                if scol in available_cols:
-                    self.data["SIGF"] = (
-                        self.mtz_data[scol].to_numpy().astype(np.float32)
-                    )
-                    self.data["SIGF_col"] = scol
+                self.data["SIGF"] = self.mtz_data[scol].to_numpy().astype(np.float32)
+                self.data["SIGF_col"] = scol
             else:
                 sigma_col = self._find_sigma_column(amplitude_col, is_intensity=False)
                 if sigma_col:
@@ -456,6 +457,22 @@ class MTZReader:
                         self.mtz_data[sigma_col].to_numpy().astype(np.float32)
                     )
                     self.data["SIGF_col"] = sigma_col
+
+        if intensity_col or amplitude_col:
+            # A sigma belongs to one data column; without a pin for that one it may not be
+            # the sigma of what is read (intensities, when there are any).
+            read = "I" if intensity_col else "F"
+            for kind in ("F", "I"):
+                pin = self.column_names.get(f"SIG{kind}")
+                if pin is None or kind in self.column_names:
+                    continue
+                if pin != self.data.get(f"SIG{read}_col"):
+                    log.warning(
+                        f"Requested sigma column '{pin}' is not applied to "
+                        f"'{self.data[f'{read}_col']}', the data column chosen "
+                        "automatically. Name its data column too (column_names, or -csf "
+                        "on the command line)."
+                    )
 
     def _extract_rfree_flags(self) -> None:
         """Extract R-free flags from the first integer ``RFREE_FLAG_NAMES`` column.
