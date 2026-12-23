@@ -167,6 +167,17 @@ def test_first_fcalc_after_cell_reassignment_uses_the_late_path(pdb_path, monkey
 
 
 @pytest.mark.unit
+def test_each_view_of_one_hkl_tensor_gets_its_own_structure_factors(pdb_path):
+    """``hkl[:n]`` and ``hkl[::2]`` start at one address and hold as many rows."""
+    model = _model(pdb_path)
+    hkl = _hkl(model)
+    with torch.no_grad():
+        whole = model(hkl).clone()
+        for rows in (slice(0, 32), slice(0, None, 2), slice(32, None)):
+            assert torch.allclose(model(hkl[rows]), whole[rows])
+
+
+@pytest.mark.unit
 def test_forward_cache_invalidates_on_a_spacegroup_change(pdb_path):
     model = _model(pdb_path)
     hkl = _hkl(model)
