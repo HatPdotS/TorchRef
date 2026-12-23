@@ -34,7 +34,7 @@ Performance
 Fixes that change results
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 - ``H 3`` and ``H 3 2`` data: maps, merging and French-Wilson no longer treat around a quarter of the reflections as systematic absences; regenerate maps and merged data made with 0.8.1 or earlier
-- Structure factors are no longer reused between strided views of one ``hkl`` tensor
+- Structure factors no longer interpolate symmetry when an explicit ``gridsize`` does not suit the space group, nor are reused between strided views of one ``hkl`` tensor
 - ``Model.rotate`` and oriented molecular-replacement search models rotate anisotropic ADPs
 - Fast rotation function no longer loses float32 accuracy near zeros of the Bessel function ``j_0``
 

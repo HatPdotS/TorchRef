@@ -3,9 +3,11 @@
 import pytest
 import torch
 
+from torchref.base.scattering import elements_to_z, get_scattering_params_by_z
 from torchref.config import dtypes
 from torchref.model import ModelFT
 from torchref.model.context import ModelContext
+from torchref.model.sf_ds import SfDS
 from torchref.model.sf_fft import SfFFT
 from torchref.symmetry import Cell, SpaceGroup
 
@@ -175,6 +177,66 @@ def test_each_view_of_one_hkl_tensor_gets_its_own_structure_factors(pdb_path):
         whole = model(hkl).clone()
         for rows in (slice(0, 32), slice(0, None, 2), slice(32, None)):
             assert torch.allclose(model(hkl[rows]), whole[rows])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "spacegroup, cell, gridsize",
+    [
+        ("P 1 21 1", (30.0, 34.0, 40.0, 90.0, 100.0, 90.0), (48, 53, 61)),
+        ("P 21 21 21", (30.0, 34.0, 40.0, 90.0, 90.0, 90.0), (47, 53, 61)),
+        ("P 31", (30.0, 30.0, 40.0, 90.0, 90.0, 120.0), (47, 47, 61)),
+        ("H 3 2", (30.0, 30.0, 40.0, 90.0, 90.0, 120.0), (47, 49, 61)),
+        # Divisible by every translation, but the three-fold couples unequal axes.
+        ("P 4 3 2", (36.0, 36.0, 36.0, 90.0, 90.0, 90.0), (54, 60, 55)),
+    ],
+)
+def test_fcalc_matches_direct_summation_on_any_explicit_grid(
+    spacegroup, cell, gridsize
+):
+    """An explicit grid need not suit the space group: symmetry is applied to F, whose
+    equivalents ``R^T h`` are integers on every grid. The bound is that of a grid the
+    engine picks itself."""
+    import gemmi
+
+    d_min, n_atoms = 2.0, 30
+    gen = torch.Generator().manual_seed(0)
+    ctx = ModelContext(cell=Cell(cell), spacegroup=SpaceGroup(spacegroup))
+    frac = torch.rand(n_atoms, 3, dtype=dtypes.float, generator=gen)
+    xyz = frac.to(ctx.cell.data.device) @ ctx.cell.fractional_matrix.T
+    adp = 10.0 + 30.0 * torch.rand(n_atoms, dtype=dtypes.float, generator=gen).to(xyz)
+    A, B = get_scattering_params_by_z(elements_to_z(["C", "N", "O"] * 10))
+    atoms = (xyz, adp, torch.ones_like(adp), A.to(xyz), B.to(xyz))
+    hkl = torch.tensor(
+        gemmi.make_miller_array(
+            gemmi.UnitCell(*cell), gemmi.SpaceGroup(spacegroup), d_min
+        ),
+        dtype=dtypes.int,
+        device=xyz.device,
+    )
+
+    exact, _ = SfDS(ctx).compute_structure_factors(hkl, *atoms)
+    engine = SfFFT(ctx, max_res=d_min, explicit_gridsize=gridsize)
+    fft, _ = engine.compute_structure_factors(hkl, *atoms)
+    assert engine.grid_shape == gridsize
+    assert float((fft - exact).norm() / exact.norm()) < 5e-3
+
+
+@pytest.mark.unit
+def test_an_explicit_grid_reproduces_the_automatic_one(pdb_path):
+    """On a deposited C2 structure an odd, prime-length grid changes F_calc by no more
+    than the residual aliasing."""
+    model = _model(pdb_path)
+    hkl = _hkl(model, 400)
+    with torch.no_grad():
+        automatic = model(hkl).clone()
+        model.explicit_gridsize = tuple(
+            next(p for p in range(n + 1, 2 * n) if all(p % q for q in range(2, p)))
+            for n in model.grid_shape
+        )
+        assert not model.spacegroup.can_index_directly(model.grid_shape)
+        explicit = model(hkl)
+    assert float((explicit - automatic).norm() / automatic.norm()) < 5e-3
 
 
 @pytest.mark.unit
