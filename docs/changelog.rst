@@ -35,6 +35,7 @@ Fixes that change results
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 - ``Model.rotate`` and oriented molecular-replacement search models rotate anisotropic ADPs
 - Fast rotation function no longer loses float32 accuracy near zeros of the Bessel function ``j_0``
+- Targets that estimate sigma_A (``ml`` and variants) raise when no reflection is free
 
 Other fixes
 ~~~~~~~~~~~

@@ -165,3 +165,50 @@ def test_column_names_with_an_sf_mmcif_file_are_refused(cif_sf_dir, pdb_dir):
             column_names={"F": "FP", "SIGF": "SIGFP"},
             device=torch.device("cpu"),
         )
+
+
+@pytest.fixture(scope="module")
+def build_without_free_set(mtz_dir, pdb_dir, tmp_path_factory):
+    """1DAW to 3.5 A with a flag column that marks every reflection work."""
+    import reciprocalspaceship as rs
+
+    ds = rs.read_mtz(str(mtz_dir / "1DAW.mtz"))
+    ds["FreeR_flag"] = rs.DataSeries(1, index=ds.index, dtype="I")
+    path = tmp_path_factory.mktemp("no_free") / "no_free.mtz"
+    ds.write_mtz(str(path))
+
+    def _build(mode):
+        return LBFGSRefinement(
+            data_file=str(path),
+            pdb=str(pdb_dir / "1DAW.pdb"),
+            device=torch.device("cpu"),
+            target_mode=mode,
+            max_res=3.5,
+        )
+
+    return _build
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("mode", ["ml", "ml_full"])
+def test_sigma_a_modes_need_a_free_set(build_without_free_set, mode):
+    """A sigma_A mode stops, the model untouched, when no reflection is free."""
+    ref = build_without_free_set(mode)
+    before = ref.model.xyz().detach().clone()
+    with pytest.raises(ValueError, match="R-free flags"):
+        ref.refine(macro_cycles=1)
+    assert torch.equal(ref.model.xyz(), before)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("mode", ["nll", "ls"])
+def test_other_modes_refine_without_a_free_set(build_without_free_set, mode):
+    """nll and ls refine on data without free reflections, rigid-body step included,
+    and the file's flags are kept."""
+    ref = build_without_free_set(mode)
+    start, _ = ref.get_rfactor()
+    ref.refine_rigid_body(iterations_per_step=5)
+    ref.refine(macro_cycles=1)
+    end, _ = ref.get_rfactor()
+    assert float(end) < float(start) + 0.01
+    assert ref.reflection_data.free.n == 0

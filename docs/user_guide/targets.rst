@@ -48,6 +48,10 @@ declares which measured column it compares against (``spec.observable``).
 - ``ls_wunit_k1`` — Phenix-style least squares: unit weights and a single global
   scale recomputed every gradient call, bypassing the scaler.
 
+``ml``, ``ml_noalpha``, ``ml_full``, ``nll_beta``, ``ml_i`` and ``ml_i_twin`` estimate
+:math:`\sigma_A` on the free reflections and raise when the data have none; ``nll``,
+``nll_i`` and the ``ls`` rows need no free set.
+
 **Intensity rows** compare :math:`I_{obs}` against :math:`|F_{calc}|^2`:
 
 - ``nll_i`` — Gaussian NLL on the observed intensities, weighted by

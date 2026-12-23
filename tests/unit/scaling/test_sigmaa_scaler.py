@@ -152,3 +152,16 @@ class TestSigmaAEstimator:
         beta, eps = _r.beta, _r.epsilon
         assert (beta > 0).all()
         assert torch.isfinite(beta).all()
+
+    def test_an_empty_free_set_is_an_error(self):
+        """No estimate exists without free reflections; the message says what to do.
+        One free reflection still gives the degenerate estimate."""
+        from torchref.refinement.model_error_estimation.sigma_a import SigmaAEstimator
+
+        *args, free = self._inputs(n=200)
+        with pytest.raises(ValueError, match="R-free flags.*nll or ls"):
+            SigmaAEstimator().get(*args, torch.zeros_like(free))
+
+        one = torch.zeros_like(free)
+        one[7] = True
+        assert torch.isfinite(SigmaAEstimator().get(*args, one).beta).all()

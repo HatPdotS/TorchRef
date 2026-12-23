@@ -964,7 +964,9 @@ class ReflectionData(CrystalDataset, DebugMixin):
         if n_free == 0:
             log.warning(
                 f"{source} R-free flags mark no measured reflection as free "
-                f"({n_work} work); keeping them, so there is no free set."
+                f"({n_work} work); keeping them, so there is no free set. R-free "
+                "and the targets that estimate sigma_A (ml, the default, and its "
+                "variants) are not available."
             )
         elif 4 * n_free > n_work:
             log.warning(
