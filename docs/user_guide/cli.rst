@@ -114,7 +114,9 @@ restraints.
 default ``difference``), the twinning options of ``torchref.refine`` (``difference``
 or ``difference_i`` with a twin law; :doc:`twinning`), ``--ded-weight``,
 ``--difference-gamma`` and ``--difference-sigma-scale`` for the difference MTZ (see
-``torchref.difference-map``).
+``torchref.difference-map``). The models have no anomalous scattering, so F(+)/F(-)
+and I(+)/I(-) are averaged on reading, here as in ``torchref.difference-map`` and
+``torchref.validate-ded``.
 
 :API: :mod:`torchref.cli.collection_difference_refine`
 

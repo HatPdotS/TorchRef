@@ -151,6 +151,33 @@ def test_difference_map_writes_df_weights_and_scale(diff_mtz):
     assert (w_q > 0).all()
 
 
+def test_difference_map_merges_friedel_pairs(project_root, pair, tmp_path):
+    """A dark file with F(+)/F(-) pairs against a merged light file gives one row per
+    unique reflection."""
+    dark = _read(pair["dir"] / "dark.mtz")
+    pairs = tmp_path / "dark_pairs.mtz"
+    dark.unstack_anomalous(columns=["F-obs", "SIGF-obs"]).write_mtz(str(pairs))
+    _run(
+        project_root,
+        "difference_map.py",
+        "-dm",
+        pair["pdb"],
+        "-dsf",
+        pairs,
+        "-lsf",
+        pair["dir"] / "light.mtz",
+        "--dmin",
+        "3.5",
+        "--device",
+        "cpu",
+        "-o",
+        tmp_path,
+    )
+    ds = _read(tmp_path / "difference_map.mtz")
+    assert len(ds) > 4000
+    assert not ds.index.duplicated().any()
+
+
 def test_mtz2map_builds_the_weighted_and_electron_maps(project_root, pair, diff_mtz):
     import gemmi
 
