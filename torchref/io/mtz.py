@@ -578,34 +578,12 @@ def read(filepath: str) -> MTZReader:
     return MTZReader().read(filepath)
 
 
-def write(
+def _dataframe_to_dataset(
     df: pd.DataFrame,
     cell: Union[list, np.ndarray, torch.Tensor],
     spacegroup: Union[str, gemmi.SpaceGroup],
-    filepath: str,
-) -> int:
-    """
-    Write a DataFrame to an MTZ file.
-
-    Parameters
-    ----------
-    df : pandas.DataFrame
-        DataFrame containing reflection data. Expected columns include
-        H, K, L (Miller indices) and recognized data columns such as
-        ``F-obs``, ``I-obs``, ``SIGF-obs``, ``SIGI-obs`` (the names used to
-        assign MTZ data types; see the column lists in the implementation).
-    cell : list, numpy.ndarray, or torch.Tensor
-        Unit cell parameters [a, b, c, alpha, beta, gamma] in A and degrees.
-    spacegroup : str or gemmi.SpaceGroup
-        Space group symbol or gemmi SpaceGroup object.
-    filepath : str
-        Output MTZ filename.
-
-    Returns
-    -------
-    int
-        Always returns 1 (failures raise rather than return a sentinel).
-    """
+) -> rs.DataSet:
+    """Build a typed :class:`reciprocalspaceship.DataSet` from a reflection table."""
     if torch.is_tensor(cell):
         cell = cell.detach().cpu().numpy().tolist()
     elif isinstance(cell, np.ndarray):
@@ -686,7 +664,38 @@ def write(
         if col in mtz_rs.columns:
             mtz_rs[col] = mtz_rs[col].astype("I")
 
-    mtz_rs = mtz_rs.infer_mtz_dtypes()
+    return mtz_rs.infer_mtz_dtypes()
+
+
+def write(
+    df: pd.DataFrame,
+    cell: Union[list, np.ndarray, torch.Tensor],
+    spacegroup: Union[str, gemmi.SpaceGroup],
+    filepath: str,
+) -> int:
+    """
+    Write a DataFrame to an MTZ file.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        DataFrame containing reflection data. Expected columns include
+        H, K, L (Miller indices) and recognized data columns such as
+        ``F-obs``, ``I-obs``, ``SIGF-obs``, ``SIGI-obs`` (the names used to
+        assign MTZ data types; see the column lists in the implementation).
+    cell : list, numpy.ndarray, or torch.Tensor
+        Unit cell parameters [a, b, c, alpha, beta, gamma] in A and degrees.
+    spacegroup : str or gemmi.SpaceGroup
+        Space group symbol or gemmi SpaceGroup object.
+    filepath : str
+        Output MTZ filename.
+
+    Returns
+    -------
+    int
+        Always returns 1 (failures raise rather than return a sentinel).
+    """
+    mtz_rs = _dataframe_to_dataset(df, cell, spacegroup)
     mtz_rs.write_mtz(filepath)
 
     return 1

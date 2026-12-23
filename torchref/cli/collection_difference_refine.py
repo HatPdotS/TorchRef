@@ -1683,18 +1683,8 @@ Examples:
         )
     data_dark.write_mtz(dark_sf_mtz, fcalc=fcalc_dark_full)
     data_light.write_mtz(light_sf_mtz, fcalc=fcalc_light_full)
-
-    def _mtz_to_cif(mtz_path, cif_path):
-        """Convert MTZ to mmCIF structure factor file via gemmi."""
-        import gemmi
-        mtz = gemmi.read_mtz_file(mtz_path)
-        m2c = gemmi.MtzToCif()
-        cif_str = m2c.write_cif_to_string(mtz)
-        with open(cif_path, "w") as f:
-            f.write(cif_str)
-
-    _mtz_to_cif(dark_sf_mtz, dark_sf_cif)
-    _mtz_to_cif(light_sf_mtz, light_sf_cif)
+    data_dark.write_cif(dark_sf_cif, fcalc=fcalc_dark_full)
+    data_light.write_cif(light_sf_cif, fcalc=fcalc_light_full)
 
     if args.verbose > 0:
         print(f"  Dark SF written to {dark_sf_mtz}, {dark_sf_cif}")

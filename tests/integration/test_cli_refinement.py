@@ -93,6 +93,12 @@ class TestCLIRefine:
             line.startswith(("TITLE", "REMARK   3")) for line in pdb_text.splitlines()
         )
         assert "_refine." not in (outdir / "refined.cif").read_text()
+        assert (outdir / "refined.mtz").exists()
+        sf_cif = outdir / "refined-sf.cif"
+        assert sf_cif.exists()
+        sf_text = sf_cif.read_text()
+        assert "_refln.pdbx_F_calc_with_solvent" in sf_text
+        assert "_refln.pdbx_FWT" in sf_text
 
     @pytest.mark.integration
     def test_twinned_refinement(self, cli_script, test_files_dir, tmp_path):

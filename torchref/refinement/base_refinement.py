@@ -1217,6 +1217,24 @@ class Refinement(DeviceMixin, DebugMixin, nnModule):
             fcalc = self.scaler(self.get_fcalc())
             self.reflection_data.write_mtz(out_mtz_path, fcalc, anomalous=anomalous)
 
+    def write_out_sf_cif(self, out_cif_path="refined_output-sf.cif", anomalous=None):
+        """Write refined structure factors and map coefficients to an SF-mmCIF file.
+
+        Parameters
+        ----------
+        out_cif_path : str
+            Output SF-mmCIF path.
+        anomalous : bool, optional
+            True emits anomalous ``pdbx_F_plus``/``pdbx_F_minus`` (and
+            ``pdbx_I_plus``/``pdbx_I_minus``) columns on the canonical ASU.
+            False writes the merged layout. None picks anomalous when the data
+            were loaded as Bijvoet pairs (``reflection_data.friedel_merged`` is
+            False).
+        """
+        with torch.no_grad():
+            fcalc = self.scaler(self.get_fcalc())
+            self.reflection_data.write_cif(out_cif_path, fcalc, anomalous=anomalous)
+
     def collect_deposition_metadata(self, metadata=None):
         """Collect refinement statistics into a ``RefinementMetadata``.
 

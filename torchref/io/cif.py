@@ -7,12 +7,18 @@ file on construction; call it (or ``get_all_restraints`` on a restraint reader)
 for the parsed content::
 
     data_dict, cell, spacegroup = cif.ReflectionCIFReader('structure-sf.cif')()
+    cif.write_reflections(data, 'output-sf.cif', fcalc=fcalc)
     df, cell, spacegroup = cif.read_model('structure.cif')()
     restraints = cif.RestraintCIFReader('ALA.cif').get_all_restraints()
 """
 
+from pathlib import Path
+from typing import TYPE_CHECKING, Optional
+
 import numpy as np
 import torch
+
+from torchref._logging import get_logger
 
 # Re-exported for torchref.io and the cif.<Reader> callers.
 from torchref.io.cif_readers import (  # noqa: F401
@@ -21,6 +27,11 @@ from torchref.io.cif_readers import (  # noqa: F401
     ReflectionCIFReader,
     RestraintCIFReader,
 )
+
+if TYPE_CHECKING:
+    from torchref.io.datasets.reflection_data import ReflectionData
+
+log = get_logger(__name__)
 
 
 def read_model(filepath: str) -> ModelCIFReader:
@@ -442,3 +453,140 @@ def write_model(df, filepath: str, metadata=None, connections=None) -> None:
     else:
         doc = st.make_mmcif_document()
         doc.write_file(filepath)
+
+
+# Ordered mapping from mtz.reflection_table column labels to PDBx _refln tags
+# and gemmi.MtzToCif format specs. In the anomalous layout, F-obs (the synthetic
+# display mean with 0-fill and no sigma) is omitted in favour of pdbx_F_plus/minus.
+_SF_CIF_MERGED_SPEC = (
+    ("R-free-flags", "status", "S"),
+    ("I-obs", "intensity_meas", ""),
+    ("SIGI-obs", "intensity_sigma", ""),
+    ("F-obs", "F_meas_au", ""),
+    ("SIGF-obs", "F_meas_sigma_au", ""),
+)
+
+_SF_CIF_ANOMALOUS_SPEC = (
+    ("R-free-flags", "status", "S"),
+    ("I-obs(+)", "pdbx_I_plus", ""),
+    ("SIGI-obs(+)", "pdbx_I_plus_sigma", ""),
+    ("I-obs(-)", "pdbx_I_minus", ""),
+    ("SIGI-obs(-)", "pdbx_I_minus_sigma", ""),
+    ("F-obs(+)", "pdbx_F_plus", ""),
+    ("SIGF-obs(+)", "pdbx_F_plus_sigma", ""),
+    ("F-obs(-)", "pdbx_F_minus", ""),
+    ("SIGF-obs(-)", "pdbx_F_minus_sigma", ""),
+)
+
+_SF_CIF_MODEL_SPEC = (
+    ("F-model", "pdbx_F_calc_with_solvent", ""),
+    ("PH-model", "pdbx_phase_calc_with_solvent", ".3f"),
+    ("FWT", "pdbx_FWT", ""),
+    ("PHWT", "pdbx_PHWT", ".3f"),
+    ("DELFWT", "pdbx_DELFWT", ""),
+    ("PHDELWT", "pdbx_DELPHWT", ".3f"),
+)
+
+
+def _mark_excluded_status(text: str, flags: np.ndarray) -> str:
+    """Set ``_refln.status`` to ``x`` where ``R-free-flags`` is negative.
+
+    ``gemmi.MtzToCif`` writes ``o`` for every non-free integer flag, which
+    would turn excluded reflections (``-1``) back into work reflections on the
+    next read.
+    """
+    import gemmi
+
+    excluded_idx = np.flatnonzero(flags < 0)
+    if excluded_idx.size == 0:
+        return text
+    doc = gemmi.cif.read_string(text)
+    block = doc.sole_block()
+    table = block.find("_refln.", ["status"])
+    if len(table) != len(flags):
+        raise RuntimeError(
+            f"SF-mmCIF row count ({len(table)}) does not match reflection "
+            f"table length ({len(flags)})"
+        )
+    for idx in excluded_idx:
+        table[int(idx)][0] = "x"
+    return doc.as_string()
+
+
+def write_reflections(
+    data: "ReflectionData",
+    filepath: str,
+    fcalc: Optional[torch.Tensor] = None,
+    anomalous: Optional[bool] = None,
+) -> None:
+    """Write a :class:`~torchref.io.datasets.reflection_data.ReflectionData` to SF-mmCIF.
+
+    Mirrors :func:`torchref.io.mtz.write_reflections` using standard PDBx
+    ``_refln`` tags. Merged: ``F_meas_au``/``F_meas_sigma_au`` and
+    ``intensity_meas``/``intensity_sigma``; anomalous:
+    ``pdbx_F_plus``/``pdbx_F_minus`` (and sigmas) and
+    ``pdbx_I_plus``/``pdbx_I_minus`` (and sigmas). R-free flags are written as
+    ``_refln.status`` (``o`` = work, ``f`` = free, ``x`` = excluded). With
+    ``fcalc``, both layouts add ``pdbx_F_calc_with_solvent``,
+    ``pdbx_phase_calc_with_solvent``, ``pdbx_FWT``, ``pdbx_PHWT``,
+    ``pdbx_DELFWT`` and ``pdbx_DELPHWT``, missing (``?``) for every reflection
+    ``data.masks()`` excludes.
+
+    Non-standard MTZ-only columns (``Validation_flag``, anomalous model
+    ``(+)/(-)`` columns and ``ANOM``/``PANOM``) have no PDBx ``_refln`` tags
+    and are omitted; use :func:`torchref.io.mtz.write_reflections` when those
+    columns are needed.
+
+    Parameters
+    ----------
+    data : ReflectionData
+        Dataset to write.
+    filepath : str
+        Output SF-mmCIF path.
+    fcalc : torch.Tensor, optional
+        Complex structure factors row-aligned with ``data.hkl``; see
+        :func:`torchref.io.mtz.reflection_table`.
+    anomalous : bool, optional
+        Anomalous layout; default is ``not data.friedel_merged``.
+    """
+    import gemmi
+
+    from torchref.io import mtz
+
+    if anomalous is None:
+        anomalous = not data.friedel_merged
+
+    df = mtz.reflection_table(data, fcalc, anomalous=anomalous)
+    mtz_obj = mtz._dataframe_to_dataset(
+        df, data.cell.data, data.spacegroup
+    ).to_gemmi()
+
+    col_types = {col.label: col.type for col in mtz_obj.columns}
+    obs_spec = _SF_CIF_ANOMALOUS_SPEC if anomalous else _SF_CIF_MERGED_SPEC
+
+    spec_lines = ["H H index_h", "K H index_k", "L H index_l"]
+    written_tags = ["index_h", "index_k", "index_l"]
+    for label, tag, fmt in (*obs_spec, *_SF_CIF_MODEL_SPEC):
+        if label in col_types:
+            line = f"{label} {col_types[label]} {tag}"
+            if fmt:
+                line = f"{line} {fmt}"
+            spec_lines.append(line)
+            written_tags.append(tag)
+
+    converter = gemmi.MtzToCif()
+    converter.free_flag_value = 0
+    converter.skip_empty = False
+    converter.skip_negative_sigi = False
+    converter.spec_lines = spec_lines
+
+    text = converter.write_cif_to_string(mtz_obj)
+    if "R-free-flags" in df.columns:
+        text = _mark_excluded_status(text, df["R-free-flags"].to_numpy())
+
+    Path(filepath).write_text(text)
+
+    layout = "anomalous" if anomalous else "merged"
+    log.info(f"✓ Wrote {layout} SF-mmCIF: {filepath}")
+    log.info(f"  Reflections: {len(df)}")
+    log.info(f"  Tags: {', '.join(written_tags)}")
