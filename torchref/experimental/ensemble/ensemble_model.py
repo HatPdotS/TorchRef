@@ -1082,7 +1082,7 @@ class EnsembleModel(ModelFT):
                 if self.cell is not None:
                     df.attrs["cell"] = self.cell.data.detach().cpu().numpy().tolist()
                 if self.spacegroup is not None:
-                    df.attrs["spacegroup"] = self.spacegroup.hm
+                    df.attrs["spacegroup"] = self.spacegroup.xhm
                 df.attrs["z"] = ""
             dfs.append(df)
         pdb_io.write_multi_model(dfs, filepath)

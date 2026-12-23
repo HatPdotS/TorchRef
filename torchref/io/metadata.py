@@ -309,7 +309,7 @@ class RefinementMetadata:
             if model.cell is not None:
                 meta.cell = [float(x) for x in model.cell.data.tolist()]
             if model.spacegroup is not None:
-                meta.spacegroup = model.spacegroup.hm
+                meta.spacegroup = model.spacegroup.xhm
         except Exception:
             pass
 

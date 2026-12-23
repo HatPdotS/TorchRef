@@ -188,7 +188,7 @@ def main():
         [mtz.cell.a, mtz.cell.b, mtz.cell.c,
          mtz.cell.alpha, mtz.cell.beta, mtz.cell.gamma]
     )
-    spacegroup = mtz.spacegroup.hm
+    spacegroup = mtz.spacegroup.xhm()
 
     log.info(f"  Cell: {cell[0]:.2f} {cell[1]:.2f} {cell[2]:.2f}  "
              f"{cell[3]:.1f} {cell[4]:.1f} {cell[5]:.1f}")

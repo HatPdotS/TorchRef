@@ -18,6 +18,7 @@ import pandas as pd
 
 from torchref._logging import enabled, get_logger
 from torchref.io.pdb import _require_elements
+from torchref.symmetry.spacegroup import spacegroup_name_in_cell
 
 log = get_logger(__name__)
 
@@ -482,7 +483,8 @@ def _space_group(data: Dict[str, Any]) -> str:
 
     Taken from ``_symmetry.space_group_name_H-M``, else from the DDL2
     ``_space_group.name_H-M_alt``: the first name gemmi accepts, with or without
-    its spaces, and ``"P 1"`` when there is none.
+    its spaces, and ``"P 1"`` when there is none. The cell settles a rhombohedral
+    name, as :func:`~torchref.symmetry.spacegroup.spacegroup_name_in_cell` says.
     """
     for tag in ("_symmetry.space_group_name_H-M", "_space_group.name_H-M_alt"):
         name = _first_value(data, tag)
@@ -491,7 +493,7 @@ def _space_group(data: Dict[str, Any]) -> str:
         for candidate in (name, name.replace(" ", "")):
             try:
                 gemmi.SpaceGroup(candidate)
-                return candidate
+                return spacegroup_name_in_cell(candidate, _cell_parameters(data))
             except ValueError:
                 continue
     return "P 1"

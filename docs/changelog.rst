@@ -39,6 +39,7 @@ Fixes that change results
 Other fixes
 ~~~~~~~~~~~
 - ``fast_translation_function`` accepts a candidate that is not on the default device
+- Crystals on rhombohedral axes (``R 3:R``, ``R 3 2:R``) are read, refined and written with their own operators, not the hexagonal ones
 
 Dependencies
 ~~~~~~~~~~~~

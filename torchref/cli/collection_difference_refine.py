@@ -1066,7 +1066,7 @@ def write_results_mtz(
     df = rs.DataSet(
         {name: values for name, (values, _) in columns.items()},
         cell=data_dark.cell.data.cpu().tolist(),
-        spacegroup=data_dark.spacegroup.hm,
+        spacegroup=data_dark.spacegroup.gemmi,
     )
     # Carry MTZ types with the values; infer_mtz_dtypes also checks the
     # result using the canonical writer's rules.
@@ -1579,7 +1579,7 @@ Examples:
             if model.cell is not None:
                 meta.cell = [float(x) for x in model.cell.data.tolist()]
             if model.spacegroup is not None:
-                meta.spacegroup = model.spacegroup.hm
+                meta.spacegroup = model.spacegroup.xhm
 
             apply_metadata_args(meta, args)
             return meta
@@ -1625,7 +1625,7 @@ Examples:
         merged_df["serial"] = range(1, len(merged_df) + 1)
         merged_df.attrs["cell"] = model_dark.cell.data.tolist()
         merged_df.attrs["spacegroup"] = (
-            model_dark.spacegroup.hm if model_dark.spacegroup else "P 1"
+            model_dark.spacegroup.xhm if model_dark.spacegroup else "P 1"
         )
 
         merged_meta = RefinementMetadata(

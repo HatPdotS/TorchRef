@@ -299,5 +299,5 @@ class Map(DeviceMixin):
             self.calculate()
 
         cell = self.data.cell.data
-        spacegroup = self.data.spacegroup.name
+        spacegroup = self.data.spacegroup.xhm
         return write_map(self._map, cell, filepath, spacegroup=spacegroup)

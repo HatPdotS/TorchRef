@@ -397,7 +397,7 @@ class MixedModel(DeviceMovementMixin, nn.Module):
             states=states,
             model_groups=groups,
             cell=None if self.cell is None else self.cell.tolist(),
-            spacegroup=None if self.spacegroup is None else self.spacegroup.hm,
+            spacegroup=None if self.spacegroup is None else self.spacegroup.xhm,
         )
 
         # Create a temporary ModelCollection-like wrapper for the writer

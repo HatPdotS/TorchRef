@@ -18,6 +18,10 @@ import numpy as np
 import pandas as pd
 
 from torchref._logging import get_logger
+from torchref.symmetry.spacegroup import (
+    spacegroup_name_for_file,
+    spacegroup_name_in_cell,
+)
 
 log = get_logger(__name__)
 
@@ -102,7 +106,8 @@ def read_crystallographic_info(
     cell : list of float or None
         Unit cell parameters [a, b, c, alpha, beta, gamma] in A and degrees.
     spacegroup : str or None
-        Space group symbol.
+        Space group symbol as written, plus ``:R`` where the cell has rhombohedral
+        axes (:func:`~torchref.symmetry.spacegroup.spacegroup_name_in_cell`).
     z : str or None
         Number of molecules per unit cell.
     """
@@ -128,7 +133,7 @@ def read_crystallographic_info(
                 # Malformed/short CRYST1 record: treat cell as unavailable
                 # rather than crashing the whole read.
                 return None, None, None
-            spacegroup = line[55:66].strip()
+            spacegroup = spacegroup_name_in_cell(line[55:66].strip(), cell)
             z = line[66:70].strip()
             return cell, spacegroup, z
     return None, None, None
@@ -771,6 +776,10 @@ def _cryst1_record(attrs) -> str:
         z = str(int(attrs.get("z")))
     except (TypeError, ValueError):
         z = ""
+    spacegroup = spacegroup_name_for_file(spacegroup, cell)
+    if len(spacegroup) > 11:
+        # "P 42/n n m:2" would push Z out of its columns; spaces are optional.
+        spacegroup = spacegroup.replace(" ", "")
     lengths = "".join(f"{length:9.3f}" for length in cell[:3])
     angles = "".join(f"{angle:7.2f}" for angle in cell[3:])
     return f"CRYST1{lengths}{angles} {spacegroup:<11}{z:>4}\n"

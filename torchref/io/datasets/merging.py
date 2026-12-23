@@ -181,7 +181,7 @@ def merge_to_spacegroup(
     if not gemmi.UnitCell(*cell.tolist()).is_compatible_with_spacegroup(target.gemmi):
         raise ValueError(
             f"Cell {[round(c, 3) for c in cell.tolist()]} is incompatible with "
-            f"{target.hm}; merging would measure the metric mismatch, not the "
+            f"{target.xhm}; merging would measure the metric mismatch, not the "
             "symmetry."
         )
     if anomalous is None:
@@ -251,8 +251,8 @@ def merge_to_spacegroup(
         I_o, gid, n_g, d_g, n_bins, torch.Generator().manual_seed(seed)
     )
     stats.source, stats.target, stats.on, stats.anomalous = (
-        source.hm,
-        target.hm,
+        source.xhm,
+        target.xhm,
         on,
         bool(anomalous),
     )
