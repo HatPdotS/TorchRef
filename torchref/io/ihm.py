@@ -220,7 +220,7 @@ class IHMReader:
 
         # The CIF readers' rule, from the first block with a cell. It reads tables
         # as CIFReader stores them: first-row values unquoted, "?" and "." as written.
-        cell = spacegroup = None
+        cell, data = None, {}
         for block in gemmi.cif.read(str(self.filepath)):
             data = {
                 category: {
@@ -232,9 +232,10 @@ class IHMReader:
                 }
                 for category in ("cell", "symmetry", "space_group")
             }
-            cell, spacegroup = _cell_parameters(data), _space_group(data)
+            cell = _cell_parameters(data)
             if cell is not None:
                 break
+        spacegroup = _space_group(data, self.filepath)
 
         mapping = IHMEnsembleMapping(
             states=states,
