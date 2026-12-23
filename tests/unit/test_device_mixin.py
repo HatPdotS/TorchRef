@@ -6,6 +6,7 @@ Covers:
 * recursive traversal of plain tensor attributes and nested containers,
 * automatic cache invalidation via ``reset_forward_cache`` / ``reset_cache``,
 * cycle protection through the thread-local visited set,
+* complex tensors keeping their imaginary part through a real-dtype move,
 * Cell in-place ``.to()`` semantics (object identity preserved).
 """
 
@@ -279,6 +280,116 @@ def test_plain_dtype_move_keeps_integer_and_bool_tensors(mtz_dir):
     masks = TensorMasks({"a": torch.tensor([True, False])}, device="cpu")
     masks.to(torch.float64)
     assert masks["a"].dtype == torch.bool
+
+
+class _ComplexHolder(DeviceMixin):
+    """Plain class with complex tensors, bare and nested, beside a real one."""
+
+    def __init__(self, dtype=torch.complex64):
+        self.value = torch.tensor([1 + 2j, 3 - 4j], dtype=dtype)
+        self.nested = {"a": [self.value.clone()], "b": (self.value.clone(),)}
+        self.weight = torch.ones(2, dtype=self.value.real.dtype)
+
+    def complex_tensors(self):
+        return [self.value, self.nested["a"][0], self.nested["b"][0]]
+
+
+class _ComplexModule(_ComplexHolder, nn.Module):
+    """The same plus a complex parameter, a complex buffer and a plain submodule."""
+
+    def __init__(self, dtype=torch.complex64):
+        nn.Module.__init__(self)
+        _ComplexHolder.__init__(self, dtype)
+        self.param = nn.Parameter(self.value.clone())
+        self.register_buffer("buf", self.value.clone())
+        self.child = nn.Module()
+        self.child.register_buffer("buf", self.value.clone())
+
+    def complex_tensors(self):
+        return super().complex_tensors() + [self.param, self.buf, self.child.buf]
+
+
+_REAL_CASTS = {
+    "to(dtype)": lambda m, d: m.to(d),
+    "to(dtype=)": lambda m, d: m.to(dtype=d),
+    "to(device, dtype)": lambda m, d: m.to("cpu", d),
+    "to(tensor)": lambda m, d: m.to(torch.zeros(1, dtype=d)),
+}
+_MODULE_CASTS = {
+    "float/double": lambda m, d: m.float() if d == torch.float32 else m.double(),
+    "plain parent": lambda m, d: nn.ModuleList([m]).to(d),
+}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("source", [torch.complex64, torch.complex128], ids=str)
+@pytest.mark.parametrize("target", [torch.float32, torch.float64], ids=str)
+@pytest.mark.parametrize(
+    "cls, cast",
+    [
+        pytest.param(cls, cast, id=f"{cls.__name__}-{name}")
+        for cls, casts in (
+            (_ComplexHolder, _REAL_CASTS),
+            (_ComplexModule, {**_REAL_CASTS, **_MODULE_CASTS}),
+        )
+        for name, cast in casts.items()
+    ],
+)
+def test_real_dtype_takes_complex_tensors_to_the_matching_complex_dtype(
+    cls, cast, source, target
+):
+    """A cast to a real dtype changes a complex tensor's precision, never its value."""
+    obj = cls(source)
+    cast(obj, target)
+
+    assert obj.weight.dtype == target
+    partner = {torch.float32: torch.complex64, torch.float64: torch.complex128}[target]
+    for tensor in obj.complex_tensors():
+        assert tensor.dtype == partner
+        assert tensor.tolist() == [1 + 2j, 3 - 4j]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
+def test_half_precision_leaves_complex_tensors_alone(dtype):
+    """No usable half-precision complex dtype exists, so complex tensors keep theirs."""
+    obj = _ComplexModule()
+    obj.to(dtype)
+    assert obj.weight.dtype == dtype
+    assert all(t.dtype == torch.complex64 for t in obj.complex_tensors())
+    assert obj.value.tolist() == [1 + 2j, 3 - 4j]
+
+
+@pytest.mark.unit
+@pytest.mark.filterwarnings("ignore:Complex modules are a new feature:UserWarning")
+def test_complex_dtype_request_is_taken_as_given():
+    """A complex dtype follows ``nn.Module.to``: complex tensors go to that dtype."""
+    obj = _ComplexHolder()
+    obj.to(torch.complex128)
+    assert all(t.dtype == torch.complex128 for t in obj.complex_tensors())
+    assert obj.value.tolist() == [1 + 2j, 3 - 4j]
+
+
+@pytest.mark.unit
+def test_move_that_changes_nothing_keeps_complex_tensors_identical():
+    """A move to the current device and dtype rebinds no tensor."""
+    obj = _ComplexModule()
+    before = [id(t) for t in obj.complex_tensors()]
+    obj.to("cpu")
+    obj.to(torch.float32)
+    assert [id(t) for t in obj.complex_tensors()] == before
+
+
+@pytest.mark.unit
+def test_dtype_tracker_of_an_object_with_only_complex_tensors_is_real():
+    """``dtype_float`` names a float dtype whatever the object owns."""
+    obj = _ComplexHolder()
+    del obj.weight, obj.nested
+    obj.dtype_float = torch.float32
+    obj.to("cpu")
+    assert obj.dtype_float == torch.float32
+    obj.to(torch.float64)
+    assert obj.dtype_float == torch.float64
 
 
 @pytest.mark.unit

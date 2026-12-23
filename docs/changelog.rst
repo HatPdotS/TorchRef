@@ -38,6 +38,7 @@ Fixes that change results
 
 Other fixes
 ~~~~~~~~~~~
+- ``.to(torch.float32)`` and other real dtypes keep complex tensors complex: casting a ``Refinement`` or ``Scaler`` no longer corrupts the bulk-solvent term
 - ``fast_translation_function`` accepts a candidate that is not on the default device
 
 Dependencies

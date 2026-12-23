@@ -6,7 +6,9 @@ plain Python classes (on module subclasses only, ``.float()`` and friends funnel
 the same ``_apply``), recursively moving: params, buffers and child modules via the
 standard machinery; raw tensor attributes on ``self``; non-Module sub-objects exposing
 ``_apply``; tensors nested in ``list``/``tuple``/``dict`` attributes; and unregistered
-``nn.Module`` instances held as plain attributes.
+``nn.Module`` instances held as plain attributes. A real dtype takes complex tensors to
+its complex partner, never to the real dtype itself, which would drop their imaginary
+part.
 
 A thread-local ``id()`` visited set makes traversal cycle-safe, and every moved node has
 ``reset_forward_cache()``/``reset_cache()`` called on it -- so a ``.to()`` is never free,
@@ -68,6 +70,45 @@ _NN_MODULE_INTERNALS = frozenset(
         "training",
     }
 )
+
+
+# Real dtypes and the complex dtype of the same precision. Half precisions are absent on
+# purpose: torch has no usable complex counterpart, so complex tensors keep theirs.
+_COMPLEX_PARTNER = {
+    torch.float32: torch.complex64,  # dtype-ok: names the dtypes a move maps between
+    torch.float64: torch.complex128,  # dtype-ok: names the dtypes a move maps between
+}
+_REAL_PARTNER = {cplx: real for real, cplx in _COMPLEX_PARTNER.items()}
+
+
+class _KeepComplex:
+    """An ``_apply`` function that never casts a complex tensor to a real dtype.
+
+    ``nn.Module.to(<real dtype>)`` does, discarding the imaginary part, while
+    ``.double()`` skips complex tensors and leaves two precisions in one object. Here
+    ``fn`` sees the real and imaginary parts of a complex tensor as a real one, so
+    whatever precision it gives them is the precision of the complex result. A request
+    for a complex dtype is the exception: ``fn`` gets the complex tensor itself.
+    """
+
+    __slots__ = ("fn",)
+
+    def __init__(self, fn):
+        # ``_apply`` wraps on every node it reaches; one layer is enough.
+        self.fn = fn.fn if isinstance(fn, _KeepComplex) else fn
+
+    def __call__(self, t):
+        if not t.is_complex():
+            return self.fn(t)
+        parts = torch.view_as_real(t.resolve_conj())
+        out = self.fn(parts)
+        if out is parts:
+            return t
+        if out.is_complex():
+            return self.fn(t)
+        if out.dtype not in _COMPLEX_PARTNER:
+            return t.to(out.device)
+        return torch.view_as_complex(out)
 
 
 class _ToRequest:
@@ -417,6 +458,9 @@ def _refresh_device_trackers(obj, fn=None):
                 obj.__dict__[attr_name] = device
 
     if dtype is not None:
+        # The trackers name a float dtype, also on an object whose only tensors are
+        # complex.
+        dtype = _REAL_PARTNER.get(dtype, dtype)
         for attr_name in _DTYPE_TRACKERS:
             if attr_name not in obj.__dict__:
                 continue
@@ -459,8 +503,12 @@ class DeviceMixin:
         Accepts the usual ``nn.Module.to`` argument forms (device, dtype,
         both, or a tensor) and follows its rules on plain classes too: a dtype
         casts only floating and complex tensors, so integer and boolean ones
-        keep theirs, and a non-floating dtype raises ``TypeError``. A call that
-        resolves to neither a device nor a dtype is a no-op that returns ``self``.
+        keep theirs, and a non-floating dtype raises ``TypeError``. A real dtype
+        takes complex tensors to the complex dtype of its precision (``float32`` to
+        ``complex64``, ``float64`` to ``complex128``; for a half precision they keep
+        theirs), where ``nn.Module.to`` would discard their imaginary part. A call
+        that resolves to neither a device nor a dtype is a no-op that returns
+        ``self``.
         """
         if _PARSE_TO is not None:
             # Let PyTorch's own parser raise on invalid arguments.
@@ -514,7 +562,8 @@ class DeviceMixin:
         Parameters
         ----------
         fn : callable
-            Tensor-to-tensor function applied to each discovered tensor.
+            Tensor-to-tensor function applied to each discovered tensor; one that
+            casts to a real dtype takes complex tensors to its complex partner.
         recurse : bool, default True
             Forwarded to ``nn.Module._apply`` to control recursion into child modules.
         """
@@ -528,6 +577,7 @@ class DeviceMixin:
             if id(self) in visited:
                 return self
             visited.add(id(self))
+            fn = _KeepComplex(fn)
 
             # Snapshot before anything moves, so step 5 can tell a real transformation
             # from a ``.to()`` that targets the current state.
