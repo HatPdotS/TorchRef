@@ -921,9 +921,10 @@ class Model(DeviceMovementMixin, DebugMixin, nn.Module):
     def connections(self) -> List[Tuple[int, int, str]]:
         """Inter-residue bonds for SSBOND, LINK and ``_struct_conn``, from the topology.
 
-        The connected topology's disulfide and link bonds; peptide bonds are implied by
-        the sequence. Without built restraints, connects a throwaway copy of the
-        topology (no pair list, nothing stored), which reads the monomer library.
+        The connected topology's disulfide and link bonds; peptide and phosphodiester
+        bonds are implied by the sequence. Without built restraints, connects a
+        throwaway copy of the topology (no pair list, nothing stored), which reads the
+        monomer library.
 
         Returns
         -------

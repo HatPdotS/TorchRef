@@ -2,8 +2,8 @@
 
 A residue node is one instance of a monomer-library template. Its identity is
 ``(chain, resseq, icode)`` -- the insertion code included, so residues 100 and 100A are
-distinct nodes. Edges are the inter-residue links: peptide bonds, disulfides, and
-explicit ``LINK`` records.
+distinct nodes. Edges are the inter-residue links: peptide bonds, phosphodiester bonds,
+disulfides, and explicit ``LINK`` records.
 
 Holds no tensors, so this is a plain dataclass; the atom-level tensors live on
 :class:`~torchref.topology.atom_graph.AtomGraph`.
@@ -29,11 +29,16 @@ DISULFIDE_MAX_DISTANCE = 2.5
 #: the 1.33 Å bond with a 50% margin, the margin gemmi's polymer connectivity uses.
 PEPTIDE_MAX_DISTANCE = 2.0
 
+#: O3'(i)-P(i+1) separation below which neighbouring nucleotides are linked: the 1.607 Å
+#: bond with the same margin.
+PHOSPHODIESTER_MAX_DISTANCE = 2.4
+
 #: Lower bound guarding against an atom being paired with itself through a
 #: coordinate duplicate.
 DISULFIDE_MIN_DISTANCE = 0.1
 
-#: How peptide links are found: by C-N distance, or from the sequence alone.
+#: How peptide and phosphodiester links are found: by C-N and O3'-P distance, or from
+#: the sequence alone.
 PEPTIDE_LINK_MODES = ("distance", "sequence")
 
 #: What is done about disulfides: bonded where two SG are found within
@@ -105,10 +110,11 @@ class ResidueGraph:
         residue name until the graph is connected.
     link_pairs : numpy.ndarray
         Residue index pairs, shape ``(L, 2)``. For a peptide link the first entry
-        donates its ``C`` and the second its ``N``.
+        donates its ``C`` and the second its ``N``; for a phosphodiester link, ``O3'``
+        and ``P``.
     link_kind : numpy.ndarray
         Link type per edge, shape ``(L,)``: ``'TRANS'`` (proline links included),
-        ``'disulf'`` or ``'LINK'``.
+        ``'p'`` (phosphodiester), ``'disulf'`` or ``'LINK'``.
     """
 
     chain: np.ndarray
@@ -371,6 +377,39 @@ def find_peptide_links(
     return _chain_links(nodes, c_rows, n_rows, xyz, PEPTIDE_MAX_DISTANCE, "protein")
 
 
+def find_phosphodiester_links(
+    nodes: Dict[str, np.ndarray],
+    o3_rows: Sequence[Sequence[int]],
+    p_rows: Sequence[Sequence[int]],
+    xyz: Optional[torch.Tensor],
+) -> List[Tuple[int, int]]:
+    """Neighbouring residue pairs of a chain carrying an O3'-P phosphodiester bond.
+
+    Neighbours are found as :func:`find_peptide_links` finds them. With coordinates the
+    pair is linked when an ``O3'`` of the first lies within
+    :data:`PHOSPHODIESTER_MAX_DISTANCE` of a ``P`` of the second; without, when both
+    residues are nucleotides by their chemical-component type.
+
+    Parameters
+    ----------
+    nodes : dict
+        Output of :func:`build_residue_nodes`.
+    o3_rows, p_rows : sequence of sequence of int
+        Per residue, the rows of its atoms named ``O3'`` and ``P``. A 5' residue
+        without a phosphate has no ``P`` and accepts no link.
+    xyz : torch.Tensor or None
+        Cartesian coordinates in Å, shape ``(N, 3)``; None links by sequence.
+
+    Returns
+    -------
+    list of tuple of int
+        ``(residue donating O3', residue donating P)`` pairs.
+    """
+    return _chain_links(
+        nodes, o3_rows, p_rows, xyz, PHOSPHODIESTER_MAX_DISTANCE, "nucleic_acid"
+    )
+
+
 def find_disulfide_links(
     sg_rows: Sequence[int],
     residue_of_row: Dict[int, int],
@@ -434,6 +473,7 @@ __all__ = [
     "build_residue_nodes",
     "polymer_type",
     "find_peptide_links",
+    "find_phosphodiester_links",
     "find_disulfide_links",
     "check_link_modes",
     "PEPTIDE_LINK_MODES",
@@ -441,5 +481,6 @@ __all__ = [
     "DISULFIDE_MAX_DISTANCE",
     "DISULFIDE_MIN_DISTANCE",
     "PEPTIDE_MAX_DISTANCE",
+    "PHOSPHODIESTER_MAX_DISTANCE",
     "WATER_RESNAMES",
 ]

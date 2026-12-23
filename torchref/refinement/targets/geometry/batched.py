@@ -69,8 +69,8 @@ def batched_geometry_nll(
         Cartesian coordinates in Å, shape ``(n_atoms, 3)`` or ``(batch, n_atoms, 3)``,
         in the atom order of ``restraints``.
     include_torsions : bool, default True
-        Include the unimodal torsion term: intra-residue, disulfide and C-beta
-        dihedrals.
+        Include the unimodal torsion term: intra-residue, disulfide, phosphodiester
+        and C-beta dihedrals.
     include_omega : bool, default True
         Include the cis/trans mixture term of the peptide omega angles.
     w_cis_proline : float, default 0.05

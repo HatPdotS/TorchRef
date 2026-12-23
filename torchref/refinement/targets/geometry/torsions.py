@@ -64,8 +64,8 @@ class TorsionTarget(GeometryTarget):
 
     Handles all torsion restraints in one target:
 
-    - **Intra-residue & disulfide torsions**: unimodal von Mises NLL
-      with periodicity handling.
+    - **Intra-residue, C-beta and link torsions** (disulfide,
+      phosphodiester): unimodal von Mises NLL with periodicity handling.
     - **Omega (peptide bond) torsions**: cis/trans von Mises mixture,
       so both cis and trans conformations are stable wells and the
       X-ray data decides which one to adopt.

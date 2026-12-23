@@ -43,10 +43,6 @@ METALS = frozenset(
 #: doubly protonated HIS, neutral LYS) costs a few percent.
 MIN_HYDROGEN_FRACTION = 0.5
 
-#: Longest O3'-P distance, in Å, read as a nucleic-acid backbone bond. The restraint
-#: build links peptides but not nucleotides, so these bonds are found here.
-_NUCLEIC_BOND_CUTOFF = 2.0
-
 AtomSelection = Union[None, str, np.ndarray, torch.Tensor, Sequence[int]]
 
 
@@ -216,8 +212,7 @@ def build_asu_topology(model: "Model", atoms: AtomSelection = None) -> AsuTopolo
     Notes
     -----
     Bonds come from the restraint topology. Its ``link`` bonds to a metal
-    (:data:`METALS`) are dropped -- AMBER's ions are non-bonded -- and nucleotide
-    O3'-P bonds, which the restraint build does not make, are added by distance.
+    (:data:`METALS`) are dropped: AMBER's ions are non-bonded.
     """
     ctx = model.ctx
     topology = ctx.topology
@@ -244,8 +239,6 @@ def build_asu_topology(model: "Model", atoms: AtomSelection = None) -> AsuTopolo
         graph.symbols,
     )
     bonds = _covalent_bonds(graph, symbol)
-    xyz = model.xyz().detach().cpu().numpy()
-    bonds = np.concatenate([bonds, _nucleic_backbone_bonds(columns, xyz)])
     residue_of = graph.residue_of.cpu().numpy().astype(np.int64)
     molecule_of = _molecules(n, bonds, residue_of)
 
@@ -384,36 +377,6 @@ def _covalent_bonds(graph: "AtomGraph", symbol: np.ndarray) -> np.ndarray:
     link = bonds[start:end]
     coordination[start:end] = metal[link[:, 0]] | metal[link[:, 1]]
     return bonds[~coordination]
-
-
-def _nucleic_backbone_bonds(
-    columns: Dict[str, np.ndarray], xyz: np.ndarray
-) -> np.ndarray:
-    """O3'(i)-P(i+1) bonds between consecutive nucleotides of a chain, ``(B, 2)``."""
-    name = columns["name"].astype(str)
-    o3 = np.flatnonzero(np.isin(name, ["O3'", "O3*"]))
-    phosphorus = np.flatnonzero(name == "P")
-    if not len(o3) or not len(phosphorus):
-        return np.zeros((0, 2), dtype=np.int64)
-    key = np.char.add(
-        np.char.add(columns["chain"].astype(str), ":"),
-        np.char.add(
-            np.asarray(columns["resseq"]).astype(str), columns["icode"].astype(str)
-        ),
-    )
-    # Residue order follows the atom order, so the next residue is the next new key.
-    residue = np.cumsum(np.r_[0, key[1:] != key[:-1]])
-    p_of_residue = {int(residue[p]): int(p) for p in phosphorus}
-    pairs = []
-    for i in o3:
-        p = p_of_residue.get(int(residue[i]) + 1)
-        if (
-            p is not None
-            and columns["chain"][p] == columns["chain"][i]
-            and np.linalg.norm(xyz[p] - xyz[i]) < _NUCLEIC_BOND_CUTOFF
-        ):
-            pairs.append((int(i), p))
-    return np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
 
 
 def _molecules(n: int, bonds: np.ndarray, residue_of: np.ndarray) -> np.ndarray:

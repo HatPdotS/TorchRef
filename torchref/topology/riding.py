@@ -21,7 +21,7 @@ phantom atoms in the structure that push the real ones around.
 
 import logging
 from dataclasses import dataclass, field
-from typing import Dict, Optional
+from typing import Dict, Optional, Sequence
 
 import numpy as np
 import torch
@@ -262,6 +262,7 @@ def build_hydrogen_topology(
     pdb,
     device: torch.device = None,
     cif_dict: Optional[Dict] = None,
+    bare: Sequence[int] = (),
 ) -> HydrogenTopology:
     """Build riding-hydrogen topology from the model's heavy-atom DataFrame.
 
@@ -275,6 +276,9 @@ def build_hydrogen_topology(
         Restraint dictionary keyed by residue name, such as ``Restraints.cif_dict``;
         each residue's hydrogens are read from its template there. None looks every
         residue up in the monomer library instead, whose last resort is a download.
+    bare : sequence of int, default ()
+        Rows of ``pdb`` that carry no hydrogen whatever their template and surroundings
+        say, such as an O3' linked to a P too far away for the neighbour search here.
 
     Returns
     -------
@@ -319,6 +323,8 @@ def build_hydrogen_topology(
     # Standard valence for expected-H-count capping
     _std_val = {"C": 4, "N": 3, "O": 2, "S": 2}
 
+    bare = set(bare)
+
     # Accumulators
     acc_parent_idx = []
     acc_bond_length = []
@@ -362,6 +368,8 @@ def build_hydrogen_topology(
 
         for par_name, h_list in parent_to_h.items():
             pidx = name_to_global[par_name]
+            if pidx in bare:
+                continue
 
             # Find heavy-atom neighbours of parent via distance
             dvec = model_xyz - model_xyz[pidx]

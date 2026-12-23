@@ -83,9 +83,10 @@ class Restraints(DeviceMixin, DebugMixin, Module):
         only, for a caller that needs the topology and nothing else, such as hydrogen
         planning; the pair search is the largest part of a build.
     peptide_links : {"distance", "sequence"}, default "distance"
-        Bond neighbouring residues of a chain whose C and N lie within 2 Å,
-        whatever their numbers, or every pair of peptide residues numbered
-        consecutively, whatever their separation.
+        Bond neighbouring residues of a chain whose C and N lie within 2 Å, or whose
+        O3' and P within 2.4 Å, whatever their numbers; or every pair of peptide
+        residues, and of nucleotides, numbered consecutively, whatever their
+        separation.
     disulfides : {"detect", "open"}, default "detect"
         Bond cysteines whose SG lie within 2.5 Å, or bond none and instead let every
         pair of cysteine sulfurs approach to the disulfide bond length without
@@ -567,10 +568,13 @@ class Restraints(DeviceMixin, DebugMixin, Module):
             self._h_topo = HydrogenTopology(device=cpu)
         else:
             riding_table = self._riding_table(xyz)
+            bonds = self.topology.atoms.bonds
+            linked = "phosphodiester" in bonds.origin_bounds
             self._h_topo = build_hydrogen_topology(
                 pdb=riding_table,
                 device=cpu,
                 cif_dict=self.cif_dict,
+                bare=bonds.origin("phosphodiester")[:, 0].tolist() if linked else (),
             )
         self._h_excl_hash = self._build_h_exclusion_hash(self._h_topo, cpu)
 
@@ -668,6 +672,9 @@ class Restraints(DeviceMixin, DebugMixin, Module):
         out("-" * 80)
         out(f"  Peptide bonds: {get_count('bond', 'peptide')}")
         out(f"  Peptide angles: {get_count('angle', 'peptide')}")
+        out(f"  Phosphodiester bonds: {get_count('bond', 'phosphodiester')}")
+        out(f"  Phosphodiester angles: {get_count('angle', 'phosphodiester')}")
+        out(f"  Phosphodiester torsions: {get_count('torsion', 'phosphodiester')}")
         out(f"  Disulfide bonds: {get_count('bond', 'disulfide')}")
         out(f"  Disulfide angles: {get_count('angle', 'disulfide')}")
         out(f"  Disulfide torsions: {get_count('torsion', 'disulfide')}")

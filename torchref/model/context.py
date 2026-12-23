@@ -293,9 +293,10 @@ class ModelContext(DeviceMixin):
         Whether hydrogens enter the structure-factor calculation. Restraints and the
         non-bonded term see them either way; the bulk-solvent mask never does.
     peptide_links : {"distance", "sequence"}, default "distance"
-        How the restraint build finds peptide bonds: between neighbouring residues of
-        a chain whose C and N lie within 2 Å, whatever their numbers, or between every
-        pair of peptide residues numbered consecutively, whatever the coordinates say.
+        How the restraint build finds the bonds along a chain: between neighbouring
+        residues whose C and N lie within 2 Å, or whose O3' and P within 2.4 Å,
+        whatever their numbers; or between every pair of peptide residues, and of
+        nucleotides, numbered consecutively, whatever the coordinates say.
         ``"sequence"`` is what :meth:`from_sequence` sets, and bridges a chain break
         that the numbering does not show. Change it, or ``disulfides``, on a context
         that already has restraints and they must be reset to None to rebuild.
@@ -460,7 +461,7 @@ class ModelContext(DeviceMixin):
         The atoms are the heavy atoms of each residue's monomer-library template
         (:meth:`Topology.from_sequence
         <torchref.topology.topology.Topology.from_sequence>`). Nothing about the
-        result depends on coordinates: peptide links follow the sequence and
+        result depends on coordinates: the chain links follow the sequence and
         disulfide bridges are left open, so :meth:`build_restraints` runs before any
         coordinates exist and returns the same graph afterwards.
 

@@ -1,12 +1,12 @@
 """Inter-residue restraint builders, and the dictionary preprocessing they share.
 
 The ``InterResidue*Builder`` classes turn a link definition (``TRANS``, ``PTRANS``,
-``disulf``) into edges over a topology. Their ``build()`` reads a
-:class:`PeptideResidues` -- the peptide-linked residue pairs and each residue's
-conformer maps, prepared once from the topology -- and returns directly; only the
-disulfide path is stateful, accumulating over ``process_disulfide_*`` calls until
-``finalize()`` (``finalize_disulfide()`` on the torsion builder). Edge indices are atom
-rows of the topology.
+``p``, ``disulf``) into edges over a topology. Their ``build()`` reads a
+:class:`LinkedResidues` -- the linked residue pairs and each residue's conformer maps,
+prepared once from the topology -- and returns directly. The torsion builder's reads
+the peptide torsions only. The other path is stateful: ``process_disulfide_*`` and
+``process_link_torsions`` calls accumulate until ``finalize()`` (``finalize_links()`` on
+the torsion builder). Edge indices are atom rows of the topology.
 
 Nothing here is re-exported at the package level; import from
 ``torchref.topology.builders``.
@@ -92,16 +92,17 @@ def _matching_conformers(
     ]
 
 
-class PeptideResidues:
-    """What the peptide-link builders read, prepared once from a topology.
+class LinkedResidues:
+    """What the link builders read, prepared once from a topology.
 
     Parameters
     ----------
     topology : Topology
         Supplies atom names, altlocs and residue ranges; edges are not needed.
     pairs : sequence of tuple of int
-        ``(residue donating C, residue donating N)`` pairs, from
-        :func:`~torchref.topology.residue_graph.find_peptide_links`.
+        ``(first partner, second partner)`` of each link: the residues donating C and
+        N, from :func:`~torchref.topology.residue_graph.find_peptide_links`, or O3' and
+        P, from :func:`~torchref.topology.residue_graph.find_phosphodiester_links`.
     xyz : numpy.ndarray or None
         Cartesian coordinates in Å, shape ``(N, 3)``; the torsion builder classifies
         each proline's omega as cis or trans from them, and as trans without them.
@@ -156,7 +157,7 @@ class PeptideResidues:
         Parameters
         ----------
         next_resname_filter : str, optional
-            Keep only pairs whose second (N-donating) conformer has this residue name,
+            Keep only pairs whose second conformer has this residue name,
             e.g. ``'PRO'`` for the proline links.
         exclude_next_resname : str, optional
             Skip pairs whose second conformer has this residue name.
@@ -164,8 +165,8 @@ class PeptideResidues:
         Yields
         ------
         tuple
-            ``(residue donating C, residue donating N, map_i, map_next)``, the last
-            two ``{atom name: row}`` for the paired conformers.
+            ``(first residue, second residue, map_i, map_next)``, the last two
+            ``{atom name: row}`` for the paired conformers.
         """
         for res_i, res_next in self.pairs:
             for map_i, map_next in _matching_conformers(
@@ -674,7 +675,7 @@ class InterResidueBondBuilder:
 
     def build(
         self,
-        residues: "PeptideResidues",
+        residues: "LinkedResidues",
         link_dict: Dict,
         device: torch.device,
         sort_indices: bool = True,
@@ -686,7 +687,7 @@ class InterResidueBondBuilder:
 
         Parameters
         ----------
-        residues : PeptideResidues
+        residues : LinkedResidues
             The linked residue pairs and their atoms.
         link_dict : dict
             Link dictionary with 'bonds' DataFrame.
@@ -696,7 +697,7 @@ class InterResidueBondBuilder:
             Whether to sort output by first atom index.
         next_resname_filter, exclude_next_resname : str, optional
             Select pairs by the second residue's name, as
-            :meth:`PeptideResidues.conformer_pairs` does.
+            :meth:`LinkedResidues.conformer_pairs` does.
 
         Returns
         -------
@@ -848,7 +849,7 @@ class InterResidueAngleBuilder:
 
     def build(
         self,
-        residues: "PeptideResidues",
+        residues: "LinkedResidues",
         link_dict: Dict,
         device: torch.device,
         sort_indices: bool = True,
@@ -859,7 +860,7 @@ class InterResidueAngleBuilder:
 
         Parameters
         ----------
-        residues : PeptideResidues
+        residues : LinkedResidues
             The linked residue pairs and their atoms.
         link_dict : Dict
             Link definition dictionary containing angle parameters.
@@ -869,7 +870,7 @@ class InterResidueAngleBuilder:
             Sort output by first atom index (default True).
         next_resname_filter, exclude_next_resname : str, optional
             Select pairs by the second residue's name, as
-            :meth:`PeptideResidues.conformer_pairs` does.
+            :meth:`LinkedResidues.conformer_pairs` does.
         """
         if "angles" not in link_dict or link_dict["angles"] is None:
             return None
@@ -948,36 +949,35 @@ class InterResidueTorsionBuilder:
         # result = {'phi': {...}, 'psi': {...}, 'omega': {...},
         #           'ramachandran': {...}}
 
-        # Or for disulfides (incremental), per pair of cysteine conformers:
+        # Or for any other link (incremental), per pair of linked conformers:
         builder = InterResidueTorsionBuilder()
-        builder.process_disulfide_torsions(map_1, map_2, link_torsions)
-        result = builder.finalize_disulfide(device)
+        builder.process_link_torsions(map_1, map_2, link_torsions)
+        result = builder.finalize_links(device)
     """
 
     def __init__(self):
-        """Initialize builder with accumulators for disulfide torsions."""
-        # Accumulators for disulfide torsions
-        self._disulfide_indices: List[np.ndarray] = []
-        self._disulfide_references: List[np.ndarray] = []
-        self._disulfide_sigmas: List[np.ndarray] = []
-        self._disulfide_periods: List[np.ndarray] = []
+        """Initialize builder with accumulators for the torsions of other links."""
+        self._link_indices: List[np.ndarray] = []
+        self._link_references: List[np.ndarray] = []
+        self._link_sigmas: List[np.ndarray] = []
+        self._link_periods: List[np.ndarray] = []
 
-    def process_disulfide_torsions(
+    def process_link_torsions(
         self,
         map_1: Dict[str, int],
         map_2: Dict[str, int],
         link_torsions: pd.DataFrame,
     ) -> None:
         """
-        Process disulfide torsion restraints.
+        Restrain every torsion of a link definition whose four atoms are present.
 
         Parameters
         ----------
         map_1, map_2 : dict
-            ``{atom name: row}`` of the two cysteine conformers the bond joins, as
+            ``{atom name: row}`` of the two conformers the bond joins, as
             :func:`_conformer_maps` gives them.
         link_torsions : pd.DataFrame
-            Torsion definitions from disulfide link.
+            Torsion definitions of the link.
         """
         for _, torsion_row in link_torsions.iterrows():
             maps = [
@@ -990,30 +990,30 @@ class InterResidueTorsionBuilder:
             if idx1 is None or idx2 is None or idx3 is None or idx4 is None:
                 continue
 
-            self._disulfide_indices.append(
+            self._link_indices.append(
                 np.array([[idx1, idx2, idx3, idx4]], dtype=np.int64)
             )
-            self._disulfide_references.append(
+            self._link_references.append(
                 np.array([float(torsion_row["value"])], dtype=np.float64)
             )
-            self._disulfide_sigmas.append(
+            self._link_sigmas.append(
                 np.array([float(torsion_row["sigma"])], dtype=np.float64)
             )
-            self._disulfide_periods.append(
-                np.array([2], dtype=np.int64)
-            )  # Period 2 for disulfide
+            self._link_periods.append(
+                np.array([int(torsion_row["period"])], dtype=np.int64)
+            )
 
-    def finalize_disulfide(
+    def finalize_links(
         self, device: torch.device, sort_indices: bool = True
     ) -> Optional[Dict[str, torch.Tensor]]:
-        """Finalize disulfide torsion restraints."""
-        if not self._disulfide_indices:
+        """Convert the accumulated link torsions to sorted tensors."""
+        if not self._link_indices:
             return None
 
-        indices = np.concatenate(self._disulfide_indices, axis=0)
-        references = np.concatenate(self._disulfide_references)
-        sigmas = np.concatenate(self._disulfide_sigmas)
-        periods = np.concatenate(self._disulfide_periods)
+        indices = np.concatenate(self._link_indices, axis=0)
+        references = np.concatenate(self._link_references)
+        sigmas = np.concatenate(self._link_sigmas)
+        periods = np.concatenate(self._link_periods)
 
         if sort_indices and len(indices) > 0:
             sort_order = np.argsort(indices[:, 0])
@@ -1033,7 +1033,7 @@ class InterResidueTorsionBuilder:
 
     def build(
         self,
-        residues: "PeptideResidues",
+        residues: "LinkedResidues",
         link_dict: Dict,
         device: torch.device,
         sort_indices: bool = True,
@@ -1274,7 +1274,7 @@ class InterResiduePlaneBuilder:
 
     def build(
         self,
-        residues: "PeptideResidues",
+        residues: "LinkedResidues",
         link_dict: Dict,
         device: torch.device,
         sort_indices: bool = True,
@@ -1284,7 +1284,7 @@ class InterResiduePlaneBuilder:
         """Build all inter-residue plane restraints, grouped by atom count.
 
         ``next_resname_filter`` and ``exclude_next_resname`` select pairs by the second
-        residue's name, as :meth:`PeptideResidues.conformer_pairs` does.
+        residue's name, as :meth:`LinkedResidues.conformer_pairs` does.
         """
         if "planes" not in link_dict or link_dict["planes"] is None:
             return None
