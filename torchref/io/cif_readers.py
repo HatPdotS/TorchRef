@@ -562,8 +562,10 @@ class ReflectionCIFReader:
         anomalous : bool, optional
             Anomalous (Bijvoet) handling. If None (default), ``pdbx_F_plus/minus``
             (or ``I``) columns are auto-detected and unstacked into explicit
-            Friedel pairs when present (anomalous preferred). True forces this;
-            False forces a merged load (Bijvoet mates averaged) even when present.
+            Friedel pairs when present. Only the paired columns are then read:
+            merged F or I beside them would give both mates the same value. True
+            warns when there are no pairs; False forces a merged load (Bijvoet mates
+            averaged) even when present.
         """
         self.filepath = Path(filepath)
         self.anomalous = anomalous
@@ -960,7 +962,9 @@ class ReflectionCIFReader:
 
         The Friedel-plus members keep their Miller index; the Friedel-minus members
         get the negated index. Centric reflections are not split (their mates are
-        equivalent), and rows whose chosen observation is missing are dropped. All
+        equivalent), and rows whose chosen observation is missing are dropped. An
+        observable without a pair is blanked: its merged value belongs to neither
+        mate, and as the intensity it would displace the paired amplitudes. All
         other per-reflection columns (phase, fom, free_flag, ...) are duplicated to
         both mates. Temporary ``_F_plus``/``_F_minus``/... columns are removed.
         """
@@ -987,6 +991,12 @@ class ReflectionCIFReader:
                 present |= out["F_obs"].notna()
             return out[present]
 
+        unpaired = [kind for kind, has in (("F", has_F), ("I", has_I)) if not has]
+        for kind in unpaired:
+            result = result.assign(
+                **{f"{kind}_obs": np.nan, f"sigma_{kind}_obs": np.nan}
+            )
+
         plus = member(result, "plus")
 
         minus = result.copy()
@@ -995,6 +1005,8 @@ class ReflectionCIFReader:
         minus = member(minus, "minus")
 
         combined = pd.concat([plus, minus], ignore_index=True)
+        for kind in unpaired:
+            self._source_tags.update({f"{kind}_col": "None", f"SIG{kind}_col": "None"})
         temp_cols = [
             c
             for c in (

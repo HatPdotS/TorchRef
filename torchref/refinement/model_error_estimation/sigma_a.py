@@ -879,9 +879,23 @@ class SigmaAEstimator:
         **kwargs
             Forwarded to :func:`estimate_beta` (``sigma_a_max``, ``shrink``, ``twin``,
             ...).
+
+        Raises
+        ------
+        ValueError
+            If ``free_mask`` selects nothing. :func:`estimate_beta` then returns
+            ``sigma_A = 0``, and a likelihood centred on the floored ``alpha`` drives
+            ``|F_calc|`` far above the data.
         """
         if self._cache is not None:
             return self._cache
+        if not bool(free_mask.any()):
+            raise ValueError(
+                "sigma_A is estimated on the free reflections and this data set has "
+                "none. Generate R-free flags (torchref.uniform-rfree --fresh, or "
+                "ReflectionData.generate_rfree_flags(force=True)), or use an x-ray "
+                "mode that needs no free set, such as nll or ls."
+            )
         with torch.no_grad():
             sh = estimate_beta(
                 F_obs, F_calc_scaled, centric, epsilon, d_star_sq, free_mask,
@@ -970,6 +984,11 @@ def sigma_a_from_data(
     -------
     SigmaAEstimate
         Every field detached and per reflection, shape (N,).
+
+    Raises
+    ------
+    ValueError
+        If ``data`` has no free reflections.
     """
     config = SigmaAConfig(sigma_a_max=sigma_a_max, shrink=shrink)
     estimator = SigmaAEstimator() if estimator is None else estimator

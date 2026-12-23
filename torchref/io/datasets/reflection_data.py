@@ -964,7 +964,9 @@ class ReflectionData(CrystalDataset, DebugMixin):
         if n_free == 0:
             log.warning(
                 f"{source} R-free flags mark no measured reflection as free "
-                f"({n_work} work); keeping them, so there is no free set."
+                f"({n_work} work); keeping them, so there is no free set. R-free "
+                "and the targets that estimate sigma_A (ml, the default, and its "
+                "variants) are not available."
             )
         elif 4 * n_free > n_work:
             log.warning(
@@ -1147,7 +1149,8 @@ class ReflectionData(CrystalDataset, DebugMixin):
         column_names : dict, optional
             Explicit column name mapping to override automatic detection.
             Supported keys: ``"F"``, ``"SIGF"``, ``"I"``, ``"SIGI"``.
-            Example: ``{"F": "dFo", "SIGF": "sig_dFo"}``.
+            Example: ``{"F": "dFo", "SIGF": "sig_dFo"}``. Calculated columns such
+            as ``FC`` or ``F-model`` are read only when named here.
         french_wilson : bool, optional
             Whether to derive amplitudes from intensities via French-Wilson.
             Default True. Set False to use existing French-Wilson-corrected
@@ -1156,13 +1159,21 @@ class ReflectionData(CrystalDataset, DebugMixin):
         anomalous : bool, optional
             Anomalous (Bijvoet) handling. If None (default), ``F(+)/F(-)`` (or
             ``I(+)/I(-)``) columns are loaded as explicit Friedel pairs when
-            present, unless ``column_names`` pins a merged F or I. True forces
-            this; False forces a merged load even when anomalous columns are present.
+            present, unless ``column_names`` pins a merged F or I. The pairs then
+            come from those columns alone, intensities before amplitudes, and merged
+            columns in the file are ignored. True warns when there are no pairs to
+            read; False forces a merged load even when anomalous columns are present.
 
         Returns
         -------
         ReflectionData
             Self, for method chaining.
+
+        Raises
+        ------
+        ValueError
+            If a column in ``column_names`` is not in the file, or if none is given
+            and the file has no column recognised as observed data.
         """
         # gemmi's readers take a str, so coerce here rather than fail deep
         # inside gemmi with an argument-type error.
@@ -1221,8 +1232,9 @@ class ReflectionData(CrystalDataset, DebugMixin):
         anomalous : bool, optional
             Anomalous (Bijvoet) handling. If None (default), ``pdbx_F_plus/minus``
             (or ``I``) columns are auto-detected and loaded as explicit Friedel
-            pairs when present (anomalous preferred). True forces this; False
-            forces a merged load (Bijvoet mates averaged) even when present.
+            pairs when present, from those columns alone: intensities before
+            amplitudes, merged columns ignored. True warns when there are no pairs;
+            False forces a merged load (Bijvoet mates averaged) even when present.
 
         Returns
         -------

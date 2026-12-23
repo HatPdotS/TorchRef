@@ -5,6 +5,7 @@ Covers:
   * An MTZ carrying F(+)/F(-) columns is auto-stacked into explicit signed-HKL
     Bijvoet pairs: friedel_merged=False, ~doubled rows, friedel_flags populated,
     Friedel mates share one R-free flag, and centrics are not duplicated.
+  * Merged columns beside F(+)/F(-) or I(+)/I(-) never supply the pairs' values.
   * ModelFT.apply_bijvoet round-trips through state_dict (it is a buffer).
 """
 
@@ -96,6 +97,149 @@ def test_a_pinned_merged_column_loads_merged_data(mtz_dir, tmp_path):
     torch.testing.assert_close(pinned.F, plain.F, rtol=0, atol=0)
     assert unpinned.friedel_merged is False
     assert len(unpinned.hkl) > len(ds)
+
+
+def _write_pairs(mtz_dir, path, paired, merged=()):
+    """1DAW with a 10 % Bijvoet difference in the ``paired`` columns' amplitudes.
+
+    ``paired`` is ``"F"`` or ``"I"``; ``merged`` names the columns of the deposited
+    file kept beside the pairs. SF-mmCIF when ``path`` ends in ``.cif``.
+    """
+    ds = rs.read_mtz(str(mtz_dir / "1DAW.mtz"))
+    data, sigma = ("FP", "SIGFP") if paired == "F" else ("I", "SIGI")
+    value, sig = (ds[c].to_numpy(dtype=np.float32) for c in (data, sigma))
+    power = 1 if paired == "F" else 2
+    types = ("G", "L") if paired == "F" else ("K", "M")
+    out = ds[["FreeR_flag", *merged]].copy()
+    for sign, factor in (("+", 1.05), ("-", 0.95)):
+        out[f"{paired}({sign})"] = rs.DataSeries(
+            value * factor**power, index=ds.index, dtype=types[0]
+        )
+        out[f"SIG{paired}({sign})"] = rs.DataSeries(sig, index=ds.index, dtype=types[1])
+    if str(path).endswith(".cif"):
+        _write_sf_cif(out, path)
+    else:
+        out.write_mtz(str(path))
+    return str(path)
+
+
+def _write_sf_cif(ds, path):
+    tags = {
+        "FP": "F_meas_au",
+        "SIGFP": "F_meas_sigma_au",
+        "I": "intensity_meas",
+        "SIGI": "intensity_sigma",
+        **{
+            f"{s}{k}({c})": f"pdbx_{k}_{n}{'_sigma' if s else ''}"
+            for k in "FI"
+            for s in ("", "SIG")
+            for c, n in (("+", "plus"), ("-", "minus"))
+        },
+    }
+    columns = [c for c in ds.columns if c in tags]
+    names = ("length_a", "length_b", "length_c")
+    names += ("angle_alpha", "angle_beta", "angle_gamma")
+    lines = ["data_test"]
+    lines += [f"_cell.{n} {v}" for n, v in zip(names, ds.cell.parameters)]
+    lines += [f"_symmetry.space_group_name_H-M '{ds.spacegroup.hm}'", "loop_"]
+    lines += [f"_refln.index_{i}" for i in "hkl"]
+    lines += [f"_refln.{tags[c]}" for c in columns]
+    values = ds[columns].to_numpy(dtype=np.float32, na_value=np.nan)
+    for hkl, row in zip(ds.get_hkls(), values):
+        cells = [str(i) for i in hkl]
+        cells += [f"{v:.4f}" if np.isfinite(v) else "?" for v in row]
+        lines.append(" ".join(cells))
+    path.write_text("\n".join(lines) + "\n")
+
+
+def _bijvoet_ratio(d):
+    """Mean |F(+) - F(-)| / F over the strong pairs, where French-Wilson leaves
+    ``sqrt(I)`` nearly alone."""
+    valid = d.masks()
+    plus, minus = {}, {}
+    rows = zip(d.hkl.tolist(), d.friedel_flags.tolist(), valid.tolist(), d.F.tolist())
+    for hkl, is_minus, ok, f in rows:
+        if ok:
+            (minus if is_minus else plus)[tuple(hkl)] = f
+    pairs = np.array([(plus[h], minus[h]) for h in plus.keys() & minus.keys()])
+    mean = pairs.mean(axis=1)
+    strong = mean > np.median(mean)
+    assert strong.sum() > 5000
+    return float((np.abs(pairs[:, 0] - pairs[:, 1]) / mean)[strong].mean())
+
+
+_MERGED = {"F": ("I", "SIGI", "FP", "SIGFP"), "I": ("FP", "SIGFP", "I", "SIGI")}
+
+
+@pytest.mark.parametrize("suffix", ["mtz", "cif"])
+@pytest.mark.parametrize("paired", ["F", "I"])
+def test_merged_columns_do_not_replace_the_pairs(mtz_dir, tmp_path, paired, suffix):
+    """The Bijvoet difference of the paired columns is loaded whatever merged
+    amplitudes and intensities the file has beside them."""
+    path = _write_pairs(mtz_dir, tmp_path / f"p.{suffix}", paired, _MERGED[paired])
+    d = ReflectionData()
+    d.load_mtz(path) if suffix == "mtz" else d.load_cif(path)
+
+    assert d.friedel_merged is False
+    assert (d.I is None) == (paired == "F")
+    assert _bijvoet_ratio(d) == pytest.approx(0.10, abs=0.005)
+
+
+def test_paired_intensities_win_over_a_merged_amplitude(mtz_dir, tmp_path):
+    """``french_wilson=False`` asks for amplitude columns, but a merged FP is no
+    amplitude of either mate: the paired intensities are converted instead."""
+    path = _write_pairs(mtz_dir, tmp_path / "p.mtz", "I", ("FP", "SIGFP"))
+    d = ReflectionData().load_mtz(path, french_wilson=False)
+
+    assert d.intensity_source == "I"
+    assert _bijvoet_ratio(d) == pytest.approx(0.10, abs=0.005)
+
+
+def test_a_merged_load_uses_the_merged_intensities(mtz_dir, tmp_path):
+    """``anomalous=False`` keeps the file's own merged intensities in play."""
+    path = _write_pairs(mtz_dir, tmp_path / "p.mtz", "F", ("I", "SIGI"))
+    plain = ReflectionData().load_mtz(str(mtz_dir / "1DAW.mtz"))
+    d = ReflectionData().load_mtz(path, anomalous=False)
+
+    assert d.friedel_merged is True
+    torch.testing.assert_close(d.F, plain.F, equal_nan=True)
+
+
+def test_forcing_pairs_beside_a_pinned_merged_column(mtz_dir, tmp_path, caplog):
+    """``anomalous=True`` cannot split a pinned merged column, and says so."""
+    path = _write_pairs(mtz_dir, tmp_path / "p.mtz", "F", ("FP", "SIGFP"))
+    d = ReflectionData().load_mtz(path, column_names={"F": "FP"}, anomalous=True)
+
+    assert d.friedel_merged is True
+    assert "'FP' is a merged column" in caplog.text
+
+
+@pytest.mark.parametrize("anomalous", [None, False])
+def test_a_pair_is_pinned_by_its_common_name(mtz_dir, tmp_path, anomalous):
+    """``"I"`` pins I(+)/I(-), read as intensities even under the ``"F"`` key; one
+    half of the pair is refused with that hint."""
+    path = _write_pairs(mtz_dir, tmp_path / "p.mtz", "I", ("FP", "SIGFP"))
+    pins = {"F": "I", "SIGF": "SIGI"}
+    d = ReflectionData().load_mtz(path, column_names=pins, anomalous=anomalous)
+    assert d.friedel_merged is (anomalous is False)
+    assert d.intensity_source == "I" and d.amplitude_source is None
+
+    with pytest.raises(ValueError, match="without the suffix"):
+        ReflectionData().load_mtz(path, column_names={"F": "I(+)"}, anomalous=anomalous)
+
+
+def test_calculated_pairs_are_not_observations(mtz_dir, tmp_path):
+    """F-model(+)/F-model(-) beside a merged FP leave the load merged, on FP; pinned,
+    they are read as pairs."""
+    path = _write_pairs(mtz_dir, tmp_path / "p.mtz", "F", ("FP", "SIGFP"))
+    ds = rs.read_mtz(path)
+    ds = ds.rename(columns={f"F({s})": f"F-model({s})" for s in "+-"})
+    ds.write_mtz(path)
+
+    d = ReflectionData().load_mtz(path)
+    assert d.friedel_merged is True and d.amplitude_source == "FP"
+    pinned = ReflectionData().load_mtz(path, column_names={"F": "F-model"})
+    assert pinned.friedel_merged is False and pinned.amplitude_source == "F-model"
 
 
 def test_centrics_not_duplicated(anomalous_two_column_mtz):

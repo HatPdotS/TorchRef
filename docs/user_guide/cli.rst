@@ -70,8 +70,12 @@ and a ``refinement_history.json`` log.
 * ``--with-rigid-body`` run rigid-body first (``--rigid-body-iter``,
   ``--rigid-body-cutoffs``)
 * ``--wavelength`` Å, the wavelength the data were collected at. Given, the model
-  includes anomalous f'/f'' and reads F(+)/F(-) as Bijvoet pairs; without it (or
+  includes anomalous f'/f'' and reads I(+)/I(-) or F(+)/F(-) as Bijvoet pairs, in
+  that order of preference and ignoring merged columns beside them; without it (or
   with ``0``) there is no anomalous scattering and the read is Friedel-merged
+* ``-csf`` / ``-csig`` the MTZ columns to read as observed data and its sigma, when
+  the automatic choice is not the one wanted. Calculated columns (``FC``,
+  ``F-model``) are read only when named here; a name the file lacks is an error
 * ``--twin-law`` refine as a two-domain twin under this reciprocal-space law
   (``-h,-k,l`` may be given as it stands); without ``--xray-mode`` the mode becomes
   ``ml_i_twin``. ``--twin-fraction`` sets ``a``, ``--refine-twin-fraction`` estimates
@@ -114,7 +118,9 @@ restraints.
 default ``difference``), the twinning options of ``torchref.refine`` (``difference``
 or ``difference_i`` with a twin law; :doc:`twinning`), ``--ded-weight``,
 ``--difference-gamma`` and ``--difference-sigma-scale`` for the difference MTZ (see
-``torchref.difference-map``).
+``torchref.difference-map``). The models have no anomalous scattering, so F(+)/F(-)
+and I(+)/I(-) are averaged on reading, here as in ``torchref.difference-map`` and
+``torchref.validate-ded``.
 
 :API: :mod:`torchref.cli.collection_difference_refine`
 

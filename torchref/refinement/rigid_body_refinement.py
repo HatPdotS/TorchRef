@@ -95,7 +95,7 @@ class RigidBodyRefinementStep:
 
     @classmethod
     def _xray_mode_for_cutoff(cls, d_min: float) -> str:
-        """Phenix-style target auto-switch, for untwinned data."""
+        """Phenix-style target auto-switch, for untwinned data with free reflections."""
         return "ls_wunit_k1" if d_min > cls.TARGET_SWITCH_RES else "ml"
 
     # -----------------------------------------------------------------------
@@ -170,10 +170,12 @@ class RigidBodyRefinementStep:
                 xray_mode = self._xray_mode_for_cutoff(d_min)
                 if twinned_mode is not None and xray_mode == "ml":
                     xray_mode = twinned_mode
-                self._rebind_for_data(
-                    original_data.filter_by_resolution(d_min=float(d_min)),
-                    xray_mode=xray_mode,
-                )
+                data = original_data.filter_by_resolution(d_min=float(d_min))
+                if data.free.n == 0:
+                    # The sigma_A modes need free reflections. A small cell can have
+                    # none inside a coarse cutoff, and nll or ls data none at all.
+                    xray_mode = "ls_wunit_k1"
+                self._rebind_for_data(data, xray_mode=xray_mode)
                 step_state = self._run_one_cutoff(d_min)
                 history.append((float(d_min), step_state))
         finally:

@@ -35,6 +35,11 @@ Fixes that change results
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 - ``Model.rotate`` and oriented molecular-replacement search models rotate anisotropic ADPs
 - Fast rotation function no longer loses float32 accuracy near zeros of the Bessel function ``j_0``
+- ``F(+)/F(-)`` keep their anomalous signal in a file that also has merged intensities
+- ``FC``, ``FCALC`` and ``F-model`` are read as data only when named (``-csf``, ``column_names``)
+- A column named with ``-csf``/``-csig`` or ``column_names`` that the file lacks is an error
+- Difference tools average ``(+)/(-)`` columns, so their output has one row per reflection
+- Targets that estimate sigma_A (``ml`` and variants) raise when no reflection is free
 
 Other fixes
 ~~~~~~~~~~~

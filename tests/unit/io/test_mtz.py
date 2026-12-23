@@ -96,3 +96,81 @@ def test_amplitude_pin_wins_over_stacked_intensities(mtz_dir, tmp_path):
     pinned = _load(path, {"F": "FP", "SIGF": "SIGFP"})
     assert pinned.amplitude_source == "FP"
     assert pinned.intensity_source is None
+
+
+def _rename(names):
+    return lambda ds: ds[["FP", "SIGFP", "FreeR_flag"]].rename(columns=names)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("label", ["FC", "FCALC", "F-model"])
+def test_a_calculated_column_is_read_only_when_named(mtz_dir, tmp_path, label):
+    """Model amplitudes are never taken for observations; the error lists the file's
+    columns and the option that names one. Named, the column loads."""
+    path = _rewrite(mtz_dir, tmp_path, _rename({"FP": label}))
+    with pytest.raises(ValueError, match="-csf") as error:
+        _load(path)
+    assert label in str(error.value) and "SIGFP" in str(error.value)
+
+    data = _load(path, {"F": label, "SIGF": "SIGFP"})
+    assert data.amplitude_source == label
+
+
+@pytest.mark.unit
+def test_an_unrecognised_observed_label_beside_a_calculated_one(mtz_dir, tmp_path):
+    """The measured column is asked for, not replaced by FC."""
+
+    def edit(ds):
+        ds["FC"] = ds["FP"].copy()
+        return ds[["FP", "SIGFP", "FC"]].rename(
+            columns={"FP": "Fobs_native", "SIGFP": "SIGFobs_native"}
+        )
+
+    path = _rewrite(mtz_dir, tmp_path, edit)
+    with pytest.raises(ValueError, match="Fobs_native"):
+        _load(path)
+    assert _load(path, {"F": "Fobs_native"}).amplitude_source == "Fobs_native"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "pins",
+    [
+        {"F": "FP", "SIGF": "SIGFPP"},
+        {"F": "I", "SIGF": "SIGII"},
+        {"I": "I", "SIGI": "SIGII"},
+        {"SIGF": "SIGFPP"},
+        {"F": "FPP"},
+    ],
+)
+@pytest.mark.parametrize("anomalous", [None, False])
+def test_a_named_column_that_is_missing_is_an_error(mtz_dir, pins, anomalous):
+    """No sigma is estimated in place of a column the caller asked for."""
+    data = ReflectionData()
+    with pytest.raises(ValueError, match="not found in MTZ.*Available.*SIGFP"):
+        data.load_mtz(str(mtz_dir / "1DAW.mtz"), column_names=pins, anomalous=anomalous)
+
+
+@pytest.mark.unit
+def test_a_sigma_named_without_its_data_column_warns(mtz_dir, caplog):
+    """SIGFP alone does not select FP: I is read with its own sigma, and the load says
+    that SIGFP is not applied. Naming the sigma in use says nothing."""
+    data = _load(str(mtz_dir / "1DAW.mtz"), {"SIGF": "SIGI"})
+    assert data.intensity_source == "I" and caplog.text == ""
+
+    _load(str(mtz_dir / "1DAW.mtz"), {"SIGF": "SIGFP"})
+    assert "'SIGFP' is not applied to 'I'" in caplog.text
+
+
+@pytest.mark.unit
+def test_averaged_pairs_with_an_unlisted_name_are_read(mtz_dir, tmp_path):
+    """A merged read takes the only observed pair in the file whatever it is called."""
+    path = _rewrite(
+        mtz_dir,
+        tmp_path,
+        lambda ds: ds[["FP", "SIGFP"]]
+        .rename(columns={"FP": "F_xds", "SIGFP": "SIGF_xds"})
+        .unstack_anomalous(["F_xds", "SIGF_xds"]),
+    )
+    data = ReflectionData().load_mtz(path, anomalous=False)
+    assert data.friedel_merged is True and data.amplitude_source == "F_xds"

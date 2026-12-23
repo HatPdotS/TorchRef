@@ -968,6 +968,10 @@ def load_reflection_data(
 ) -> "ReflectionData":
     """Load reflection data from MTZ or CIF, auto-detected by extension.
 
+    Friedel-merged: F(+)/F(-) or I(+)/I(-) are averaged. The models these tools
+    build have no anomalous scattering to tell mates apart, and as pairs each
+    acentric reflection would be counted, and written, twice.
+
     Parameters
     ----------
     path : str
@@ -988,9 +992,9 @@ def load_reflection_data(
     data = ReflectionData(device=str(device))
     suffix = Path(path).suffix.lower()
     if suffix in (".cif",):
-        data.load_cif(path)
+        data.load_cif(path, anomalous=False)
     else:
-        data.load_mtz(path, column_names=column_names)
+        data.load_mtz(path, column_names=column_names, anomalous=False)
     return data
 
 
